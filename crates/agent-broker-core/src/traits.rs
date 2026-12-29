@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::BrokerError;
 use crate::model::{
-    DEFAULT_GATED_TTL_SECONDS, EntityKind, EntityProfile, MAX_PROFILE_BYTES, validate_identifier,
-    validate_ttl_seconds,
+    DEFAULT_GATED_TTL_SECONDS, EntityKind, EntityProfile, MAX_PROFILE_BYTES, MAX_STORE_TOTAL_BYTES,
+    ValidatorConfig, validate_identifier, validate_ttl_seconds,
 };
 
 /// Maximum number of JSON profile files read from a single store directory.
@@ -26,23 +26,35 @@ pub trait ProfileStore: Send + Sync {
     fn get(&self, entity_id: &str) -> Result<EntityProfile, BrokerError>;
 }
 
-/// Directory-backed JSON profile store with bounded reads, symlink rejection, and path-traversal protection.
+/// Directory-backed JSON profile store with bounded reads, symlink rejection (`O_NOFOLLOW`),
+/// total-byte caps, and path-traversal protection.
 #[derive(Debug, Clone)]
 pub struct FileProfileStore {
     root: PathBuf,
+    validator: ValidatorConfig,
 }
 
 impl FileProfileStore {
-    /// Open a profile store directory after canonicalizing and verifying it is a directory.
+    /// Open a profile store directory after rejecting symlinks and verifying it is a directory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, BrokerError> {
-        let p = path.as_ref();
-        if p.as_os_str().is_empty() {
+        Self::open_with_config(path, ValidatorConfig::default())
+    }
+
+    /// Open a profile store directory with a custom [`ValidatorConfig`].
+    pub fn open_with_config(
+        path: impl AsRef<Path>,
+        validator: ValidatorConfig,
+    ) -> Result<Self, BrokerError> {
+        let raw = path.as_ref();
+        if raw.as_os_str().is_empty() {
             return Err(BrokerError::UnsafePath(
                 "store path must not be empty".into(),
             ));
         }
-        let meta = fs::symlink_metadata(p)
-            .map_err(|err| BrokerError::Io(format!("unable to stat store directory: {err}")))?;
+        // Strip trailing path separators so symlink_metadata inspects the symlink itself, not its target.
+        let normalized = strip_trailing_slashes(raw);
+        let meta = fs::symlink_metadata(&normalized)
+            .map_err(|_| BrokerError::Io("unable to stat store directory".into()))?;
         if meta.file_type().is_symlink() {
             return Err(BrokerError::UnsafePath(
                 "store root directory must not be a symlink".into(),
@@ -53,10 +65,12 @@ impl FileProfileStore {
                 "store path is not a directory".into(),
             ));
         }
-        let canonical = fs::canonicalize(p).map_err(|err| {
-            BrokerError::Io(format!("unable to canonicalize store directory: {err}"))
-        })?;
-        Ok(Self { root: canonical })
+        let canonical = fs::canonicalize(&normalized)
+            .map_err(|_| BrokerError::Io("unable to canonicalize store directory".into()))?;
+        Ok(Self {
+            root: canonical,
+            validator,
+        })
     }
 
     /// Return the canonical store root directory path.
@@ -64,63 +78,39 @@ impl FileProfileStore {
         &self.root
     }
 
-    /// Read and strictly validate a single JSON profile file with bounded size and symlink checks.
+    /// Read and strictly validate a single JSON profile file using `O_NOFOLLOW | O_NONBLOCK`
+    /// and `fstat` (on Unix) to prevent symlink and FIFO TOCTOU issues.
     pub fn load_file(path: &Path) -> Result<EntityProfile, BrokerError> {
-        let meta = fs::symlink_metadata(path)
-            .map_err(|err| BrokerError::Io(format!("unable to stat profile file: {err}")))?;
-        if meta.file_type().is_symlink() {
-            return Err(BrokerError::UnsafePath(format!(
-                "refusing to follow symlink profile file `{}`",
-                path.display()
-            )));
-        }
-        if !meta.is_file() {
-            return Err(BrokerError::UnsafePath(format!(
-                "profile path `{}` is not a regular file",
-                path.display()
-            )));
-        }
-        if meta.len() > MAX_PROFILE_BYTES as u64 {
-            return Err(BrokerError::SizeLimit(format!(
-                "profile file `{}` exceeds maximum size of {MAX_PROFILE_BYTES} bytes",
-                path.display()
-            )));
-        }
-        let file = fs::File::open(path)
-            .map_err(|err| BrokerError::Io(format!("unable to open profile file: {err}")))?;
-        let mut buf = String::new();
-        let mut limited = file.take((MAX_PROFILE_BYTES as u64) + 1);
-        limited
-            .read_to_string(&mut buf)
-            .map_err(|err| BrokerError::Io(format!("unable to read profile file: {err}")))?;
-        if buf.len() > MAX_PROFILE_BYTES {
-            return Err(BrokerError::SizeLimit(format!(
-                "profile file `{}` exceeds maximum size of {MAX_PROFILE_BYTES} bytes",
-                path.display()
-            )));
-        }
-        EntityProfile::from_json_str_strict(&buf)
+        Self::load_file_with_config(path, &ValidatorConfig::default())
+    }
+
+    /// Read and strictly validate a single JSON profile file with a custom [`ValidatorConfig`].
+    pub fn load_file_with_config(
+        path: &Path,
+        validator: &ValidatorConfig,
+    ) -> Result<EntityProfile, BrokerError> {
+        let (buf, _len) = read_regular_file_bounded(path, MAX_PROFILE_BYTES as u64)?;
+        EntityProfile::from_json_str_strict_with_config(&buf, validator)
     }
 
     fn load_all_checked(&self) -> Result<BTreeMap<String, EntityProfile>, BrokerError> {
         let mut entries: Vec<PathBuf> = Vec::new();
         let read_dir = fs::read_dir(&self.root)
-            .map_err(|err| BrokerError::Io(format!("unable to list store directory: {err}")))?;
+            .map_err(|_| BrokerError::Io("unable to list store directory".into()))?;
         for entry in read_dir {
-            let entry = entry
-                .map_err(|err| BrokerError::Io(format!("error reading store entry: {err}")))?;
+            let entry =
+                entry.map_err(|_| BrokerError::Io("error reading store directory entry".into()))?;
             let file_type = entry
                 .file_type()
-                .map_err(|err| BrokerError::Io(format!("error inspecting store entry: {err}")))?;
+                .map_err(|_| BrokerError::Io("error inspecting store directory entry".into()))?;
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
             if file_type.is_symlink() {
-                return Err(BrokerError::UnsafePath(format!(
-                    "refusing to follow symlink `{}` in store",
-                    path.display()
-                )));
+                return Err(BrokerError::UnsafePath(
+                    "refusing to follow symlink profile file in store".into(),
+                ));
             }
             if !file_type.is_file() {
                 continue;
@@ -147,17 +137,105 @@ impl FileProfileStore {
         entries.sort();
 
         let mut map = BTreeMap::new();
+        let mut total_bytes: u64 = 0;
         for path in entries {
-            let profile = Self::load_file(&path)?;
-            if let Some(existing) = map.insert(profile.entity_id.clone(), profile) {
-                return Err(BrokerError::Validation(format!(
-                    "duplicate entityId `{}` across store files",
-                    existing.entity_id
+            let remaining = MAX_STORE_TOTAL_BYTES.saturating_sub(total_bytes);
+            if remaining == 0 {
+                return Err(BrokerError::SizeLimit(format!(
+                    "store exceeds total size limit of {MAX_STORE_TOTAL_BYTES} bytes"
                 )));
+            }
+            let file_cap = (MAX_PROFILE_BYTES as u64).min(remaining);
+            let (buf, read_len) = read_regular_file_bounded(&path, file_cap)?;
+            total_bytes = total_bytes.saturating_add(read_len);
+            if total_bytes > MAX_STORE_TOTAL_BYTES {
+                return Err(BrokerError::SizeLimit(format!(
+                    "store exceeds total size limit of {MAX_STORE_TOTAL_BYTES} bytes"
+                )));
+            }
+            let profile = EntityProfile::from_json_str_strict_with_config(&buf, &self.validator)?;
+            if map.insert(profile.entity_id.clone(), profile).is_some() {
+                return Err(BrokerError::Validation(
+                    "duplicate entityId detected across store files".into(),
+                ));
             }
         }
         Ok(map)
     }
+}
+
+fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        let mut end = bytes.len();
+        while end > 1 && bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        PathBuf::from(OsStr::from_bytes(&bytes[..end]))
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_path_buf()
+    }
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<(String, u64), BrokerError> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|err| {
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    BrokerError::UnsafePath("refusing to follow symlink profile file".into())
+                } else {
+                    BrokerError::Io("unable to open profile file".into())
+                }
+            })?
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|_| BrokerError::Io("unable to stat profile file".into()))?;
+        if meta.file_type().is_symlink() {
+            return Err(BrokerError::UnsafePath(
+                "refusing to follow symlink profile file".into(),
+            ));
+        }
+        fs::File::open(path).map_err(|_| BrokerError::Io("unable to open profile file".into()))?
+    };
+
+    let meta = file
+        .metadata()
+        .map_err(|_| BrokerError::Io("unable to fstat profile file".into()))?;
+    if !meta.is_file() {
+        return Err(BrokerError::UnsafePath(
+            "profile path is not a regular file".into(),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(BrokerError::SizeLimit(format!(
+            "profile file exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+
+    let mut buf = String::new();
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited
+        .read_to_string(&mut buf)
+        .map_err(|_| BrokerError::Io("unable to read profile file as UTF-8".into()))?;
+    let actual_len = buf.len() as u64;
+    if actual_len > max_bytes {
+        return Err(BrokerError::SizeLimit(format!(
+            "profile file exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+    Ok((buf, actual_len))
 }
 
 impl ProfileStore for FileProfileStore {
@@ -176,7 +254,7 @@ impl ProfileStore for FileProfileStore {
         let map = self.load_all_checked()?;
         map.get(entity_id)
             .cloned()
-            .ok_or_else(|| BrokerError::NotFound(entity_id.to_owned()))
+            .ok_or_else(|| BrokerError::NotFound("entity not found".into()))
     }
 }
 
@@ -193,10 +271,7 @@ impl InMemoryProfileStore {
         for profile in profiles {
             profile.validate()?;
             if map.contains_key(&profile.entity_id) {
-                return Err(BrokerError::Validation(format!(
-                    "duplicate entityId `{}`",
-                    profile.entity_id
-                )));
+                return Err(BrokerError::Validation("duplicate entityId".into()));
             }
             map.insert(profile.entity_id.clone(), profile);
         }
@@ -221,7 +296,7 @@ impl ProfileStore for InMemoryProfileStore {
         self.profiles
             .get(entity_id)
             .cloned()
-            .ok_or_else(|| BrokerError::NotFound(entity_id.to_owned()))
+            .ok_or_else(|| BrokerError::NotFound("entity not found".into()))
     }
 }
 
@@ -230,7 +305,7 @@ impl ProfileStore for InMemoryProfileStore {
 pub struct ApprovalRequest {
     /// Contract schema version (always `1`).
     pub schema_version: u32,
-    /// Stable approval identifier (`[A-Za-z0-9_-]{1,128}`).
+    /// Unpredictable approval identifier (`broker_req_<32 hex chars>`).
     pub approval_id: String,
     /// Action kind (`access_grant` for Tier 2 PII access).
     pub action: String,
@@ -240,7 +315,7 @@ pub struct ApprovalRequest {
     pub title: String,
     /// Human-readable request summary.
     pub summary: String,
-    /// Caller-supplied justification.
+    /// Caller-supplied justification (validated, bounded, no control/bidi chars).
     pub reason: String,
     /// Subject metadata containing the requesting thread ID.
     pub subject: ApprovalSubject,
@@ -334,7 +409,7 @@ impl ApprovalHook for InMemoryGrantHook {
         let guard = self.allowed.lock().expect("in-memory grant lock");
         let Some(allowed_fields) = guard.get(&req.target.entity_id) else {
             return Ok(ApprovalDecision::Denied {
-                reason: format!("entity `{}` not pre-authorized", req.target.entity_id),
+                reason: "entity not pre-authorized".into(),
             });
         };
         let granted: Vec<String> = req
@@ -346,10 +421,7 @@ impl ApprovalHook for InMemoryGrantHook {
             .collect();
         if granted.is_empty() {
             return Ok(ApprovalDecision::Denied {
-                reason: format!(
-                    "no requested fields pre-authorized on entity `{}`",
-                    req.target.entity_id
-                ),
+                reason: "no requested fields pre-authorized".into(),
             });
         }
         Ok(ApprovalDecision::Approved {

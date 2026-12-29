@@ -1,7 +1,6 @@
 //! Policy evaluation and thread-scoped monotonic TTL grant cache.
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -10,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::BrokerError;
 use crate::model::{
     DEFAULT_GATED_TTL_SECONDS, EntityKind, EntityProfile, FieldTier, ProfileField,
-    validate_identifier, validate_ttl_seconds,
+    validate_identifier, validate_reason, validate_ttl_seconds,
 };
 use crate::traits::{
     ApprovalDecision, ApprovalHook, ApprovalRequest, ApprovalSubject, ApprovalTarget,
@@ -40,6 +39,9 @@ pub struct EntitySummary {
 }
 
 /// Field projection returned in an [`EntityView`].
+///
+/// Tier 3 (`secret_ref`) fields never expose their raw `secretRef` URI to agent context;
+/// only `present: true` and `redacted: true` metadata are returned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FieldView {
@@ -47,7 +49,7 @@ pub struct FieldView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret_ref: Option<String>,
+    pub present: Option<bool>,
     #[serde(default)]
     pub redacted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -87,14 +89,20 @@ struct GrantKey {
     field: String,
 }
 
+#[derive(Default)]
+struct GrantState {
+    grants: BTreeMap<GrantKey, Instant>,
+    revoke_generations: BTreeMap<String, u64>,
+}
+
 /// Core policy engine combining a [`ProfileStore`], [`ApprovalHook`], optional [`SecretHandoffHook`],
-/// and a thread-scoped TTL grant cache backed by monotonic `Instant` expiry.
+/// and a thread-scoped TTL grant cache backed by monotonic `Instant` expiry and per-thread
+/// revocation generation counters.
 pub struct BrokerEngine {
     store: Arc<dyn ProfileStore>,
     approval: Arc<dyn ApprovalHook>,
     secret_handoff: Option<Arc<dyn SecretHandoffHook>>,
-    grants: Mutex<BTreeMap<GrantKey, Instant>>,
-    approval_seq: AtomicU64,
+    state: Mutex<GrantState>,
 }
 
 impl BrokerEngine {
@@ -113,12 +121,14 @@ impl BrokerEngine {
             store,
             approval,
             secret_handoff,
-            grants: Mutex::new(BTreeMap::new()),
-            approval_seq: AtomicU64::new(1),
+            state: Mutex::new(GrantState::default()),
         }
     }
 
-    /// Return Tier 1 `organization` and `person` (self) summaries.
+    /// Return Tier 1 `organization` and `person` summaries.
+    ///
+    /// `person` is returned ONLY when explicitly marked `isSelf: true` so arbitrary customer
+    /// or contact person records are never mistaken for the local operator.
     pub fn whoami(&self) -> Result<WhoAmI, BrokerError> {
         let all = self.store.list(None)?;
         let organization = all
@@ -129,7 +139,6 @@ impl BrokerEngine {
         let person = all
             .iter()
             .find(|p| p.kind == EntityKind::Person && p.is_self)
-            .or_else(|| all.iter().find(|p| p.kind == EntityKind::Person))
             .map(Self::tier1_only_view);
         Ok(WhoAmI {
             organization,
@@ -159,7 +168,8 @@ impl BrokerEngine {
     /// - Tier 1 (`public`) values are always returned.
     /// - Tier 2 (`gated_pii`) values are returned ONLY when an unexpired grant exists for `(thread_id, entity_id, field)`;
     ///   otherwise they are omitted and marked `redacted: true`.
-    /// - Tier 3 (`secret_ref`) fields NEVER return plaintext values; only opaque `secretRef` metadata is returned.
+    /// - Tier 3 (`secret_ref`) fields NEVER return plaintext values or raw `secretRef` URIs;
+    ///   only `{ tier: "secret_ref", present: true, redacted: true }` metadata is returned.
     pub fn get_entity(
         &self,
         thread_id: Option<&str>,
@@ -171,8 +181,8 @@ impl BrokerEngine {
         }
         let profile = self.store.get(entity_id)?;
         let now = Instant::now();
-        let mut grants = self.grants.lock().expect("grant cache lock");
-        grants.retain(|_, exp| *exp > now);
+        let mut state = self.state.lock().expect("grant cache lock");
+        state.grants.retain(|_, exp| *exp > now);
 
         let mut fields = BTreeMap::new();
         for (key, field) in &profile.fields {
@@ -185,7 +195,7 @@ impl BrokerEngine {
                 FieldTier::Public => FieldView {
                     tier: FieldTier::Public,
                     value: field.value.clone(),
-                    secret_ref: None,
+                    present: None,
                     redacted: false,
                     description: field.description.clone(),
                 },
@@ -196,13 +206,13 @@ impl BrokerEngine {
                             entity_id: profile.entity_id.clone(),
                             field: key.clone(),
                         };
-                        grants.get(&gk).is_some_and(|exp| *exp > now)
+                        state.grants.get(&gk).is_some_and(|exp| *exp > now)
                     });
                     if granted {
                         FieldView {
                             tier: FieldTier::GatedPii,
                             value: field.value.clone(),
-                            secret_ref: None,
+                            present: None,
                             redacted: false,
                             description: field.description.clone(),
                         }
@@ -210,7 +220,7 @@ impl BrokerEngine {
                         FieldView {
                             tier: FieldTier::GatedPii,
                             value: None,
-                            secret_ref: None,
+                            present: None,
                             redacted: true,
                             description: field.description.clone(),
                         }
@@ -219,7 +229,7 @@ impl BrokerEngine {
                 FieldTier::SecretRef => FieldView {
                     tier: FieldTier::SecretRef,
                     value: None,
-                    secret_ref: field.secret_ref.clone(),
+                    present: Some(true),
                     redacted: true,
                     description: field.description.clone(),
                 },
@@ -249,6 +259,7 @@ impl BrokerEngine {
     ) -> Result<RequestFieldsResult, BrokerError> {
         validate_identifier("threadId", thread_id)?;
         validate_identifier("entityId", entity_id)?;
+        validate_reason(reason)?;
         if fields.is_empty() {
             return Err(BrokerError::InvalidArgument(
                 "at least one field must be requested".into(),
@@ -257,14 +268,16 @@ impl BrokerEngine {
 
         let profile = self.store.get(entity_id)?;
         let mut gated_to_request = Vec::new();
+        let mut requested_set = BTreeSet::new();
         let mut min_effective_ttl = ttl_seconds.unwrap_or(DEFAULT_GATED_TTL_SECONDS);
         validate_ttl_seconds("ttlSeconds", min_effective_ttl)?;
 
         for field_name in fields {
             validate_identifier("field", field_name)?;
-            let field = profile.fields.get(field_name).ok_or_else(|| {
-                BrokerError::NotFound(format!("field `{field_name}` on entity `{entity_id}`"))
-            })?;
+            let field = profile
+                .fields
+                .get(field_name)
+                .ok_or_else(|| BrokerError::NotFound("field not found on entity".into()))?;
             match field.tier {
                 FieldTier::SecretRef => {
                     return Err(BrokerError::DenyNeverPrint {
@@ -273,18 +286,19 @@ impl BrokerEngine {
                     });
                 }
                 FieldTier::GatedPii => {
-                    let cap = EntityProfile::effective_ttl_seconds(field);
-                    if cap < min_effective_ttl {
-                        min_effective_ttl = cap;
+                    if requested_set.insert(field_name.clone()) {
+                        let cap = EntityProfile::effective_ttl_seconds(field);
+                        if cap < min_effective_ttl {
+                            min_effective_ttl = cap;
+                        }
+                        gated_to_request.push(field_name.clone());
                     }
-                    gated_to_request.push(field_name.clone());
                 }
                 FieldTier::Public => {}
             }
         }
 
-        let seq = self.approval_seq.fetch_add(1, Ordering::Relaxed);
-        let approval_id = format!("broker_req_{seq}");
+        let approval_id = generate_approval_id()?;
 
         if gated_to_request.is_empty() {
             return Ok(RequestFieldsResult {
@@ -295,6 +309,16 @@ impl BrokerEngine {
                 reason: Some("requested fields are public and already readable".into()),
             });
         }
+
+        // Capture revocation generation BEFORE invoking the external approval hook (M2).
+        let gen_before = {
+            let state = self.state.lock().expect("grant cache lock");
+            state
+                .revoke_generations
+                .get(thread_id)
+                .copied()
+                .unwrap_or(0)
+        };
 
         let req = ApprovalRequest {
             schema_version: 1,
@@ -323,12 +347,43 @@ impl BrokerEngine {
                 ttl_seconds,
             } => {
                 validate_ttl_seconds("approved ttlSeconds", ttl_seconds)?;
+                // Only accept fields that were actually in the original request set (M1).
+                let filtered: Vec<String> = approved_fields
+                    .into_iter()
+                    .filter(|f| requested_set.contains(f))
+                    .collect();
+                if filtered.is_empty() {
+                    return Ok(RequestFieldsResult {
+                        approval_id,
+                        approved: false,
+                        granted_fields: Vec::new(),
+                        ttl_seconds: 0,
+                        reason: Some("approval contained no requested gated_pii fields".into()),
+                    });
+                }
+
                 let bounded_ttl = ttl_seconds.min(min_effective_ttl);
-                self.grant(thread_id, entity_id, &approved_fields, bounded_ttl)?;
+                let inserted = self.grant_if_generation_matches(
+                    thread_id,
+                    &profile,
+                    &filtered,
+                    bounded_ttl,
+                    gen_before,
+                )?;
+                if !inserted {
+                    return Ok(RequestFieldsResult {
+                        approval_id,
+                        approved: false,
+                        granted_fields: Vec::new(),
+                        ttl_seconds: 0,
+                        reason: Some("thread was revoked while approval was pending".into()),
+                    });
+                }
+
                 Ok(RequestFieldsResult {
                     approval_id,
                     approved: true,
-                    granted_fields: approved_fields,
+                    granted_fields: filtered,
                     ttl_seconds: bounded_ttl,
                     reason: None,
                 })
@@ -344,7 +399,7 @@ impl BrokerEngine {
     }
 
     /// Hand off a Tier 3 `secretRef` URI to the configured [`SecretHandoffHook`].
-    /// Never returns plaintext secret material.
+    /// Never returns plaintext secret material or the raw `secretRef` URI to the caller.
     pub fn handoff_secret(
         &self,
         thread_id: &str,
@@ -359,9 +414,10 @@ impl BrokerEngine {
             BrokerError::SecretHandoff("no secret handoff hook configured".into())
         })?;
         let profile = self.store.get(entity_id)?;
-        let field = profile.fields.get(field_name).ok_or_else(|| {
-            BrokerError::NotFound(format!("field `{field_name}` on entity `{entity_id}`"))
-        })?;
+        let field = profile
+            .fields
+            .get(field_name)
+            .ok_or_else(|| BrokerError::NotFound("field not found on entity".into()))?;
         if field.tier != FieldTier::SecretRef {
             return Err(BrokerError::InvalidArgument(format!(
                 "field `{field_name}` on entity `{entity_id}` is not a secret_ref field"
@@ -374,6 +430,7 @@ impl BrokerEngine {
     }
 
     /// Insert a thread-scoped TTL grant directly into the monotonic grant cache.
+    /// Per-field `ttlSeconds` caps are enforced for every granted field (M1).
     pub fn grant(
         &self,
         thread_id: &str,
@@ -386,12 +443,13 @@ impl BrokerEngine {
         validate_ttl_seconds("ttlSeconds", ttl_seconds)?;
 
         let profile = self.store.get(entity_id)?;
-        let mut to_grant = Vec::with_capacity(fields.len());
+        let mut to_grant: Vec<(String, u64)> = Vec::with_capacity(fields.len());
         for field_name in fields {
             validate_identifier("field", field_name)?;
-            let field: &ProfileField = profile.fields.get(field_name).ok_or_else(|| {
-                BrokerError::NotFound(format!("field `{field_name}` on entity `{entity_id}`"))
-            })?;
+            let field: &ProfileField = profile
+                .fields
+                .get(field_name)
+                .ok_or_else(|| BrokerError::NotFound("field not found on entity".into()))?;
             if field.tier == FieldTier::SecretRef {
                 return Err(BrokerError::DenyNeverPrint {
                     entity_id: entity_id.to_owned(),
@@ -399,37 +457,80 @@ impl BrokerEngine {
                 });
             }
             if field.tier == FieldTier::GatedPii {
-                to_grant.push(field_name.clone());
+                let effective_ttl = ttl_seconds.min(EntityProfile::effective_ttl_seconds(field));
+                to_grant.push((field_name.clone(), effective_ttl));
             }
         }
 
-        let expiry = Instant::now() + Duration::from_secs(ttl_seconds);
-        let mut grants = self.grants.lock().expect("grant cache lock");
-        for field in to_grant {
-            grants.insert(
+        let now = Instant::now();
+        let mut state = self.state.lock().expect("grant cache lock");
+        for (field, eff_ttl) in to_grant {
+            state.grants.insert(
                 GrantKey {
                     thread_id: thread_id.to_owned(),
                     entity_id: entity_id.to_owned(),
                     field,
                 },
-                expiry,
+                now + Duration::from_secs(eff_ttl),
             );
         }
         Ok(())
     }
 
-    /// Immediately revoke all active grants for `thread_id`.
+    /// Immediately revoke all active grants for `thread_id` and bump its revocation generation
+    /// so any in-flight approvals captured before revocation are discarded (M2).
     pub fn revoke(&self, thread_id: &str) -> Result<usize, BrokerError> {
         validate_identifier("threadId", thread_id)?;
-        let mut grants = self.grants.lock().expect("grant cache lock");
-        let before = grants.len();
-        grants.retain(|k, _| k.thread_id != thread_id);
-        Ok(before - grants.len())
+        let mut state = self.state.lock().expect("grant cache lock");
+        let gen_entry = state
+            .revoke_generations
+            .entry(thread_id.to_owned())
+            .or_insert(0);
+        *gen_entry = gen_entry.saturating_add(1);
+        let before = state.grants.len();
+        state.grants.retain(|k, _| k.thread_id != thread_id);
+        Ok(before - state.grants.len())
     }
 
     /// Return all stored entity profiles for Tier 1 startup context rendering.
     pub fn all_profiles(&self) -> Result<Vec<EntityProfile>, BrokerError> {
         self.store.list(None)
+    }
+
+    fn grant_if_generation_matches(
+        &self,
+        thread_id: &str,
+        profile: &EntityProfile,
+        fields: &[String],
+        ttl_seconds: u64,
+        expected_gen: u64,
+    ) -> Result<bool, BrokerError> {
+        let now = Instant::now();
+        let mut state = self.state.lock().expect("grant cache lock");
+        let current_gen = state
+            .revoke_generations
+            .get(thread_id)
+            .copied()
+            .unwrap_or(0);
+        if current_gen != expected_gen {
+            return Ok(false);
+        }
+        for field_name in fields {
+            if let Some(field) = profile.fields.get(field_name)
+                && field.tier == FieldTier::GatedPii
+            {
+                let effective_ttl = ttl_seconds.min(EntityProfile::effective_ttl_seconds(field));
+                state.grants.insert(
+                    GrantKey {
+                        thread_id: thread_id.to_owned(),
+                        entity_id: profile.entity_id.clone(),
+                        field: field_name.clone(),
+                    },
+                    now + Duration::from_secs(effective_ttl),
+                );
+            }
+        }
+        Ok(true)
     }
 
     fn tier1_only_view(profile: &EntityProfile) -> EntityView {
@@ -441,7 +542,7 @@ impl BrokerEngine {
                     FieldView {
                         tier: FieldTier::Public,
                         value: field.value.clone(),
-                        secret_ref: None,
+                        present: None,
                         redacted: false,
                         description: field.description.clone(),
                     },
@@ -456,5 +557,122 @@ impl BrokerEngine {
             revision: profile.revision.clone(),
             fields,
         }
+    }
+}
+
+/// Generate an unpredictable unique approval ID (`broker_req_<32 lowercase hex chars>`)
+/// using OS cryptographic entropy.
+fn generate_approval_id() -> Result<String, BrokerError> {
+    let mut bytes = [0u8; 16];
+    fill_os_random(&mut bytes)?;
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(format!("broker_req_{hex}"))
+}
+
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) -> Result<(), BrokerError> {
+    use std::io::Read;
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|_| BrokerError::Io("unable to open OS entropy source".into()))?;
+    file.read_exact(buf)
+        .map_err(|_| BrokerError::Io("unable to read OS entropy source".into()))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn fill_os_random(buf: &mut [u8]) -> Result<(), BrokerError> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let mut out = 0;
+    while out < buf.len() {
+        let s = RandomState::new().build_hasher().finish().to_le_bytes();
+        let take = (buf.len() - out).min(s.len());
+        buf[out..out + take].copy_from_slice(&s[..take]);
+        out += take;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::InMemoryProfileStore;
+
+    #[test]
+    fn expired_grant_is_evicted_and_redacted() {
+        let org = EntityProfile::from_json_str_strict(
+            r#"{
+                "schema": "agent-foundry.entity-profile.v1",
+                "entityId": "exp-org",
+                "kind": "organization",
+                "displayName": "Expiry Org",
+                "fields": {
+                    "email": { "tier": "gated_pii", "value": "exp@acme.example" }
+                }
+            }"#,
+        )
+        .unwrap();
+        let store = Arc::new(InMemoryProfileStore::from_profiles(vec![org]).unwrap());
+        let engine = BrokerEngine::new(store);
+
+        // Insert a grant that has already expired using checked_sub.
+        let expired_at = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        {
+            let mut state = engine.state.lock().expect("grant cache lock");
+            state.grants.insert(
+                GrantKey {
+                    thread_id: "t-exp".into(),
+                    entity_id: "exp-org".into(),
+                    field: "email".into(),
+                },
+                expired_at,
+            );
+        }
+
+        let view = engine.get_entity(Some("t-exp"), "exp-org", None).unwrap();
+        assert!(view.fields["email"].redacted);
+        assert!(view.fields["email"].value.is_none());
+    }
+
+    #[test]
+    fn grant_enforces_per_field_ttl_cap() {
+        let org = EntityProfile::from_json_str_strict(
+            r#"{
+                "schema": "agent-foundry.entity-profile.v1",
+                "entityId": "cap-org",
+                "kind": "organization",
+                "displayName": "Cap Org",
+                "fields": {
+                    "short": { "tier": "gated_pii", "value": "s@acme.example", "ttlSeconds": 60 },
+                    "long": { "tier": "gated_pii", "value": "l@acme.example", "ttlSeconds": 3600 }
+                }
+            }"#,
+        )
+        .unwrap();
+        let store = Arc::new(InMemoryProfileStore::from_profiles(vec![org]).unwrap());
+        let engine = BrokerEngine::new(store);
+        let before = Instant::now();
+        engine
+            .grant("t-cap", "cap-org", &["short".into(), "long".into()], 3600)
+            .unwrap();
+        let state = engine.state.lock().unwrap();
+        let short_exp = state.grants[&GrantKey {
+            thread_id: "t-cap".into(),
+            entity_id: "cap-org".into(),
+            field: "short".into(),
+        }];
+        let long_exp = state.grants[&GrantKey {
+            thread_id: "t-cap".into(),
+            entity_id: "cap-org".into(),
+            field: "long".into(),
+        }];
+        assert!(short_exp.duration_since(before) <= Duration::from_secs(65));
+        assert!(long_exp.duration_since(before) >= Duration::from_secs(3595));
     }
 }

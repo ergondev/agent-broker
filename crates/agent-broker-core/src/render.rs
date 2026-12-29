@@ -86,10 +86,19 @@ fn render_markdown(profiles: &[&EntityProfile], max_bytes: usize) -> String {
     let mut truncated = false;
 
     for profile in profiles {
-        let mut block = format!("\n## {} ({})\n", profile.display_name, profile.kind);
+        let mut block = format!(
+            "\n## {} ({})\n",
+            escape_markdown_inline(&profile.display_name),
+            profile.kind
+        );
         block.push_str(&format!("- entityId: `{}`\n", profile.entity_id));
         if !profile.aliases.is_empty() {
-            block.push_str(&format!("- aliases: {}\n", profile.aliases.join(", ")));
+            let escaped_aliases: Vec<String> = profile
+                .aliases
+                .iter()
+                .map(|a| escape_markdown_inline(a))
+                .collect();
+            block.push_str(&format!("- aliases: {}\n", escaped_aliases.join(", ")));
         }
         for (key, field) in &profile.fields {
             if field.tier != FieldTier::Public {
@@ -177,10 +186,19 @@ fn render_json(profiles: &[&EntityProfile], max_bytes: usize) -> Result<String, 
 }
 
 fn format_inline_value(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(s) => s.replace(['\r', '\n'], " "),
+    let raw = match value {
+        serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
-    }
+    };
+    escape_markdown_inline(&raw)
+}
+
+fn escape_markdown_inline(input: &str) -> String {
+    input
+        .replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ")
+        .replace('`', "'")
+        .replace("<!--", "&lt;!--")
+        .replace("-->", "--&gt;")
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
