@@ -1,0 +1,17 @@
+[package]
+name = "agent-broker-mcp"
+description = "Zero-bloat stdio JSON-RPC 2.0 MCP server exposing agent-broker context tools."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "agent-broker-mcp"
+path = "src/main.rs"
+
+[dependencies]
+agent-broker-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

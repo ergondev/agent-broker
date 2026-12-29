@@ -1,0 +1,33 @@
+{
+  "schemaVersion": "agent-foundry.entity-profile.v1",
+  "entityId": "person:alex-operator",
+  "kind": "person",
+  "displayName": "Alex Operator",
+  "aliases": ["alex"],
+  "relationships": [
+    {
+      "type": "member_of",
+      "targetEntityId": "org:acme-widgets"
+    }
+  ],
+  "metadata": {
+    "locale": "en-GB",
+    "updatedAt": "2026-12-30T00:00:00Z",
+    "sources": ["profile:manual"]
+  },
+  "fields": {
+    "role": {
+      "tier": "public",
+      "value": "Platform Engineer"
+    },
+    "timezone": {
+      "tier": "public",
+      "value": "UTC"
+    },
+    "personalPhone": {
+      "tier": "gated_pii",
+      "value": "+1-555-0199",
+      "ttlSeconds": 300
+    }
+  }
+}

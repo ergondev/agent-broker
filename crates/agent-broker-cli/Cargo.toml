@@ -1,0 +1,17 @@
+[package]
+name = "agent-broker-cli"
+description = "CLI for querying, validating, and rendering agent-broker entity profiles."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "agent-broker"
+path = "src/main.rs"
+
+[dependencies]
+agent-broker-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

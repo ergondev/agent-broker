@@ -1,0 +1,35 @@
+{
+  "schemaVersion": "agent-foundry.entity-profile.v1",
+  "entityId": "org:acme-widgets",
+  "kind": "organization",
+  "displayName": "Acme Widgets",
+  "aliases": ["acme", "acme-inc"],
+  "metadata": {
+    "locale": "en-GB",
+    "updatedAt": "2026-12-30T00:00:00Z",
+    "sources": ["registry:primary"]
+  },
+  "fields": {
+    "domain": {
+      "tier": "public",
+      "value": "acme.example",
+      "description": "Primary public website domain."
+    },
+    "supportEmail": {
+      "tier": "public",
+      "value": "support@acme.example",
+      "description": "Public customer support address."
+    },
+    "billingEmail": {
+      "tier": "gated_pii",
+      "value": "billing@acme.example",
+      "ttlSeconds": 900,
+      "description": "Finance contact email requiring a thread-scoped grant."
+    },
+    "apiToken": {
+      "tier": "secret_ref",
+      "secretRef": "vault://acme-widgets/prod/api-token",
+      "description": "Opaque pointer to production API token. Never printed to agent context."
+    }
+  }
+}
