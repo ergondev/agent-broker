@@ -7,21 +7,20 @@ use serde_json::json;
 fn test_engine() -> BrokerEngine {
     let org = EntityProfile::from_json_str_strict(
         r#"{
-            "schema": "agent-foundry.entity-profile.v1",
+            "schemaVersion": "agent-foundry.entity-profile.v1",
             "entityId": "acme-widgets",
             "kind": "organization",
             "displayName": "Acme Widgets",
-            "isSelf": true,
             "fields": {
                 "domain": { "tier": "public", "value": "acme.example" },
-                "billingEmail": { "tier": "gated_pii", "value": "billing@acme.example" },
+                "billingEmail": { "tier": "gated_pii", "value": "billing@acme.example", "ttlSeconds": 900 },
                 "apiToken": { "tier": "secret_ref", "secretRef": "vault://acme/api-token" }
             }
         }"#,
     )
     .unwrap();
     let store = Arc::new(InMemoryProfileStore::from_profiles(vec![org]).unwrap());
-    BrokerEngine::new(store)
+    BrokerEngine::new(store).with_self_ids(Some("acme-widgets".into()), None)
 }
 
 #[test]

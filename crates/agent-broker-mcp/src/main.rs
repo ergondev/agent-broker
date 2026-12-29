@@ -23,7 +23,16 @@ fn main() -> ExitCode {
 fn run() -> Result<(), BrokerError> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut store_dir = env::var_os("AGENT_BROKER_STORE_DIR").map(PathBuf::from);
-    let mut bound_thread_id = env::var("AGENT_BROKER_THREAD_ID").ok();
+    // Fail closed on non-UTF-8 AGENT_BROKER_THREAD_ID rather than silently running unpinned (N2).
+    let mut bound_thread_id = match env::var("AGENT_BROKER_THREAD_ID") {
+        Ok(val) => Some(val),
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err(BrokerError::InvalidArgument(
+                "AGENT_BROKER_THREAD_ID must be valid UTF-8".into(),
+            ));
+        }
+    };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {

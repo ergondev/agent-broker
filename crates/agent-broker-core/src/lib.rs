@@ -11,9 +11,10 @@ pub use engine::{BrokerEngine, EntitySummary, EntityView, FieldView, RequestFiel
 pub use error::{BrokerError, redact_error_message};
 pub use model::{
     DEFAULT_ALLOWED_SECRET_REF_SCHEMES, DEFAULT_GATED_TTL_SECONDS, ENTITY_PROFILE_SCHEMA_V1,
-    EntityKind, EntityProfile, FieldTier, MAX_GATED_TTL_SECONDS, MAX_REASON_LEN,
-    MAX_STORE_TOTAL_BYTES, MIN_GATED_TTL_SECONDS, ProfileField, ValidatorConfig,
-    validate_identifier, validate_reason, validate_ttl_seconds,
+    EntityKind, EntityMetadata, EntityProfile, EntityRelationship, FieldTier,
+    MAX_GATED_TTL_SECONDS, MAX_REASON_LEN, MAX_STORE_TOTAL_BYTES, MIN_GATED_TTL_SECONDS,
+    ProfileField, ValidatorConfig, validate_entity_id, validate_field_key, validate_identifier,
+    validate_reason, validate_ttl_seconds,
 };
 pub use render::{DEFAULT_MAX_STARTUP_BYTES, RenderFormat, render_startup_context};
 pub use traits::{

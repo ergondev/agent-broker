@@ -63,9 +63,8 @@ pub fn render_startup_context(
 
     let mut sorted: Vec<&EntityProfile> = profiles.iter().collect();
     sorted.sort_by(|a, b| {
-        b.is_self
-            .cmp(&a.is_self)
-            .then_with(|| a.kind.cmp(&b.kind))
+        a.kind
+            .cmp(&b.kind)
             .then_with(|| a.entity_id.cmp(&b.entity_id))
     });
 

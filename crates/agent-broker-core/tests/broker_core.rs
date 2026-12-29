@@ -5,10 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_broker_core::{
-    ApprovalDecision, ApprovalHook, ApprovalRequest, BrokerEngine, BrokerError,
-    DEFAULT_GATED_TTL_SECONDS, DenyAllApprovalHook, EntityKind, EntityProfile, FieldTier,
-    FileProfileStore, InMemoryGrantHook, InMemoryProfileStore, ProfileStore, RenderFormat,
-    SecretHandoffHook, SecretHandoffReceipt, render_startup_context,
+    ApprovalDecision, ApprovalHook, ApprovalRequest, BrokerEngine, BrokerError, EntityKind,
+    EntityProfile, FieldTier, FileProfileStore, InMemoryGrantHook, InMemoryProfileStore,
+    ProfileStore, RenderFormat, SecretHandoffHook, SecretHandoffReceipt, render_startup_context,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -26,13 +25,16 @@ fn temp_dir(prefix: &str) -> PathBuf {
 
 fn sample_org_json() -> &'static str {
     r#"{
-        "schema": "agent-foundry.entity-profile.v1",
-        "entityId": "acme-widgets",
+        "schemaVersion": "agent-foundry.entity-profile.v1",
+        "entityId": "org:acme-widgets",
         "kind": "organization",
         "displayName": "Acme Widgets",
         "aliases": ["acme"],
-        "revision": "rev-1",
-        "isSelf": true,
+        "metadata": {
+            "locale": "en-GB",
+            "updatedAt": "2026-12-30T00:00:00Z",
+            "sources": ["registry:primary"]
+        },
         "fields": {
             "domain": { "tier": "public", "value": "acme.example" },
             "billingEmail": { "tier": "gated_pii", "value": "billing@acme.example", "ttlSeconds": 300 },
@@ -43,22 +45,52 @@ fn sample_org_json() -> &'static str {
 
 fn sample_person_json() -> &'static str {
     r#"{
-        "schema": "agent-foundry.entity-profile.v1",
-        "entityId": "alice-operator",
+        "schemaVersion": "agent-foundry.entity-profile.v1",
+        "entityId": "person:alice-operator",
         "kind": "person",
         "displayName": "Alice Operator",
-        "isSelf": true,
+        "relationships": [
+            { "type": "member_of", "targetEntityId": "org:acme-widgets" }
+        ],
         "fields": {
             "role": { "tier": "public", "value": "Engineering Lead" },
-            "personalPhone": { "tier": "gated_pii", "value": "+1-555-0100" }
+            "personalPhone": { "tier": "gated_pii", "value": "+1-555-0100", "ttlSeconds": 900 }
         }
     }"#
 }
 
 #[test]
+fn c1_canonical_agent_foundry_fixtures_parity() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/entity-profile-v1");
+    let mut valid_count = 0;
+    for entry in fs::read_dir(base.join("valid")).expect("read valid fixtures") {
+        let path = entry.unwrap().path();
+        let raw = fs::read_to_string(&path).unwrap();
+        EntityProfile::from_json_str_strict(&raw).unwrap_or_else(|e| {
+            panic!("valid fixture {} failed: {e}", path.display());
+        });
+        valid_count += 1;
+    }
+    assert_eq!(valid_count, 5, "expected 5 canonical valid fixtures");
+
+    let mut invalid_count = 0;
+    for entry in fs::read_dir(base.join("invalid")).expect("read invalid fixtures") {
+        let path = entry.unwrap().path();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(
+            EntityProfile::from_json_str_strict(&raw).is_err(),
+            "invalid fixture {} unexpectedly passed",
+            path.display()
+        );
+        invalid_count += 1;
+    }
+    assert_eq!(invalid_count, 11, "expected 11 canonical invalid fixtures");
+}
+
+#[test]
 fn rejects_duplicate_json_keys_including_nested_without_echoing_keys() {
     let raw = r#"{
-        "schema": "agent-foundry.entity-profile.v1",
+        "schemaVersion": "agent-foundry.entity-profile.v1",
         "entityId": "dup",
         "kind": "brand",
         "displayName": "Dup Brand",
@@ -77,7 +109,7 @@ fn rejects_duplicate_json_keys_including_nested_without_echoing_keys() {
 #[test]
 fn h1_validation_errors_never_leak_offending_values_or_schema() {
     let wrong_tier_val = r#"{
-        "schema": "agent-foundry.entity-profile.v1",
+        "schemaVersion": "agent-foundry.entity-profile.v1",
         "entityId": "leak-check",
         "kind": "person",
         "displayName": "Leak Check",
@@ -91,7 +123,7 @@ fn h1_validation_errors_never_leak_offending_values_or_schema() {
     assert!(!msg.contains("sk-live-SECRET123"));
 
     let bad_schema = r#"{
-        "schema": "sk-live-schema-secret",
+        "schemaVersion": "sk-live-schema-secret",
         "entityId": "bad-schema",
         "kind": "organization",
         "displayName": "Bad Schema",
@@ -114,7 +146,7 @@ fn h2_rejects_disallowed_secret_ref_schemes_and_credential_uris() {
     ] {
         let raw = format!(
             r#"{{
-                "schema": "agent-foundry.entity-profile.v1",
+                "schemaVersion": "agent-foundry.entity-profile.v1",
                 "entityId": "bad-ref",
                 "kind": "workspace",
                 "displayName": "Bad Ref",
@@ -140,7 +172,7 @@ fn rejects_control_chars_bidi_and_non_ascii_identifiers() {
         "bad\u{200B}id",
     ] {
         let raw = serde_json::json!({
-            "schema": "agent-foundry.entity-profile.v1",
+            "schemaVersion": "agent-foundry.entity-profile.v1",
             "entityId": bad_id,
             "kind": "customer",
             "displayName": "Bad",
@@ -155,35 +187,27 @@ fn rejects_control_chars_bidi_and_non_ascii_identifiers() {
 }
 
 #[test]
-fn rejects_plaintext_value_on_secret_ref_tier() {
-    let raw = r#"{
-        "schema": "agent-foundry.entity-profile.v1",
-        "entityId": "leak-attempt",
-        "kind": "workspace",
-        "displayName": "Leak Attempt",
-        "fields": {
-            "apiKey": {
-                "tier": "secret_ref",
-                "secretRef": "vault://acme/key",
-                "value": "plaintext-should-fail"
-            }
-        }
+fn enforces_gated_pii_ttl_bounds_and_redacted_exclusivity() {
+    let redacted_ok = r#"{
+        "schemaVersion": "agent-foundry.entity-profile.v1",
+        "entityId": "redacted-ok",
+        "kind": "customer",
+        "displayName": "Redacted OK",
+        "fields": { "email": { "tier": "gated_pii", "ttlSeconds": 900, "redacted": true } }
     }"#;
-    let err = EntityProfile::from_json_str_strict(raw).unwrap_err();
-    assert!(matches!(err, BrokerError::Validation(_)));
-}
+    assert!(EntityProfile::from_json_str_strict(redacted_ok).is_ok());
 
-#[test]
-fn enforces_gated_pii_ttl_bounds_and_default() {
-    let profile = EntityProfile::from_json_str_strict(sample_person_json()).unwrap();
-    let phone = profile.fields.get("personalPhone").unwrap();
-    assert_eq!(
-        EntityProfile::effective_ttl_seconds(phone),
-        DEFAULT_GATED_TTL_SECONDS
-    );
+    let missing_ttl = r#"{
+        "schemaVersion": "agent-foundry.entity-profile.v1",
+        "entityId": "ttl-missing",
+        "kind": "person",
+        "displayName": "TTL Missing",
+        "fields": { "email": { "tier": "gated_pii", "value": "a@b.example" } }
+    }"#;
+    assert!(EntityProfile::from_json_str_strict(missing_ttl).is_err());
 
     let too_low = r#"{
-        "schema": "agent-foundry.entity-profile.v1",
+        "schemaVersion": "agent-foundry.entity-profile.v1",
         "entityId": "ttl-low",
         "kind": "person",
         "displayName": "TTL Low",
@@ -192,7 +216,7 @@ fn enforces_gated_pii_ttl_bounds_and_default() {
     assert!(EntityProfile::from_json_str_strict(too_low).is_err());
 
     let too_high = r#"{
-        "schema": "agent-foundry.entity-profile.v1",
+        "schemaVersion": "agent-foundry.entity-profile.v1",
         "entityId": "ttl-high",
         "kind": "person",
         "displayName": "TTL High",
@@ -202,7 +226,7 @@ fn enforces_gated_pii_ttl_bounds_and_default() {
 }
 
 #[test]
-fn file_store_loads_profiles_and_rejects_symlinks_without_leaking_paths() {
+fn n1_file_store_rejects_symlinks_with_trailing_slashes_and_dots() {
     let dir = temp_dir("file-store");
     let org_path = dir.join("org.json");
     fs::write(&org_path, sample_org_json()).unwrap();
@@ -210,7 +234,7 @@ fn file_store_loads_profiles_and_rejects_symlinks_without_leaking_paths() {
     let store = FileProfileStore::open(&dir).unwrap();
     let list = store.list(None).unwrap();
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0].entity_id, "acme-widgets");
+    assert_eq!(list[0].entity_id, "org:acme-widgets");
 
     let link_path = dir.join("link.json");
     symlink(&org_path, &link_path).unwrap();
@@ -218,14 +242,20 @@ fn file_store_loads_profiles_and_rejects_symlinks_without_leaking_paths() {
     assert!(matches!(err, BrokerError::UnsafePath(_)));
     assert!(!err.to_string().contains(&dir.display().to_string()));
 
-    // Trailing slash on symlink root must still be rejected.
-    let root_link = temp_dir("root-link-parent").join("symdir");
+    let parent = temp_dir("root-link-parent");
+    let root_link = parent.join("symdir");
     symlink(&dir, &root_link).unwrap();
-    let with_slash = format!("{}/", root_link.display());
-    let err_root = FileProfileStore::open(&with_slash).unwrap_err();
-    assert!(matches!(err_root, BrokerError::UnsafePath(_)));
+    for suffix in ["/", "/.", "/./", "/./."] {
+        let candidate = format!("{}{suffix}", root_link.display());
+        let err_root = FileProfileStore::open(&candidate).unwrap_err();
+        assert!(
+            matches!(err_root, BrokerError::UnsafePath(_)),
+            "expected UnsafePath for symlink root `{candidate}`"
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&parent);
 }
 
 #[test]
@@ -234,12 +264,16 @@ fn broker_engine_enforces_tier_access_grants_and_revocation() {
     let person = EntityProfile::from_json_str_strict(sample_person_json()).unwrap();
     let store = Arc::new(InMemoryProfileStore::from_profiles(vec![org, person]).unwrap());
 
-    let engine_closed =
-        BrokerEngine::with_hooks(store.clone(), Arc::new(DenyAllApprovalHook), None);
-    let denied = engine_closed
+    // N5: without explicit self IDs, whoami() must not fall back to arbitrary org or person.
+    let engine_no_self = BrokerEngine::new(store.clone());
+    let who_empty = engine_no_self.whoami().unwrap();
+    assert!(who_empty.organization.is_none());
+    assert!(who_empty.person.is_none());
+
+    let denied = engine_no_self
         .request_fields(
             "thread-1",
-            "acme-widgets",
+            "org:acme-widgets",
             &["billingEmail".into()],
             "invoice check",
             Some(300),
@@ -250,21 +284,25 @@ fn broker_engine_enforces_tier_access_grants_and_revocation() {
     assert_eq!(denied.approval_id.len(), "broker_req_".len() + 32);
 
     let hook = Arc::new(InMemoryGrantHook::new());
-    hook.allow("acme-widgets", "billingEmail");
-    let engine = BrokerEngine::with_hooks(store, hook, None);
+    hook.allow("org:acme-widgets", "billingEmail");
+    let engine = BrokerEngine::with_hooks(store, hook, None)
+        .with_self_ids(
+            Some("org:acme-widgets".into()),
+            Some("person:alice-operator".into()),
+        )
+        .with_node("test-node");
 
     let who = engine.whoami().unwrap();
-    assert_eq!(who.organization.unwrap().entity_id, "acme-widgets");
-    assert_eq!(who.person.unwrap().entity_id, "alice-operator");
+    assert_eq!(who.organization.unwrap().entity_id, "org:acme-widgets");
+    assert_eq!(who.person.unwrap().entity_id, "person:alice-operator");
 
     let orgs = engine
         .list_entities(Some(EntityKind::Organization))
         .unwrap();
     assert_eq!(orgs.len(), 1);
 
-    // Before grant: Tier 2 is redacted, Tier 3 returns present:true, redacted:true (no raw URI).
     let view_before = engine
-        .get_entity(Some("thread-1"), "acme-widgets", None)
+        .get_entity(Some("thread-1"), "org:acme-widgets", None)
         .unwrap();
     assert_eq!(
         view_before.fields["domain"].value.as_ref().unwrap(),
@@ -279,11 +317,10 @@ fn broker_engine_enforces_tier_access_grants_and_revocation() {
     let serialized = serde_json::to_string(&view_before).unwrap();
     assert!(!serialized.contains("vault://acme/prod/api-token"));
 
-    // Requesting Tier 3 returns DENY_NEVER_PRINT.
     let err = engine
         .request_fields(
             "thread-1",
-            "acme-widgets",
+            "org:acme-widgets",
             &["apiToken".into()],
             "need key",
             None,
@@ -291,11 +328,10 @@ fn broker_engine_enforces_tier_access_grants_and_revocation() {
         .unwrap_err();
     assert_eq!(err.code(), "DENY_NEVER_PRINT");
 
-    // Approve Tier 2 for thread-1.
     let res = engine
         .request_fields(
             "thread-1",
-            "acme-widgets",
+            "org:acme-widgets",
             &["billingEmail".into()],
             "invoice check",
             Some(600),
@@ -304,24 +340,27 @@ fn broker_engine_enforces_tier_access_grants_and_revocation() {
     assert!(res.approved);
     assert_eq!(res.ttl_seconds, 300);
 
-    // Unrelated thread-2 does not see thread-1's grant.
     let view_t2 = engine
-        .get_entity(Some("thread-2"), "acme-widgets", None)
+        .get_entity(Some("thread-2"), "org:acme-widgets", None)
         .unwrap();
     assert!(view_t2.fields["billingEmail"].redacted);
 
     let removed = engine.revoke("thread-1").unwrap();
     assert_eq!(removed, 1);
     let view_after = engine
-        .get_entity(Some("thread-1"), "acme-widgets", None)
+        .get_entity(Some("thread-1"), "org:acme-widgets", None)
         .unwrap();
     assert!(view_after.fields["billingEmail"].redacted);
 }
 
-struct OverbroadApprovalHook;
+struct InspectingApprovalHook;
 
-impl ApprovalHook for OverbroadApprovalHook {
-    fn request_approval(&self, _req: &ApprovalRequest) -> Result<ApprovalDecision, BrokerError> {
+impl ApprovalHook for InspectingApprovalHook {
+    fn request_approval(&self, req: &ApprovalRequest) -> Result<ApprovalDecision, BrokerError> {
+        assert_eq!(req.schema_version, 1);
+        assert_eq!(req.subject.node, "node-alpha");
+        assert!(req.expires_at.ends_with('Z'));
+        assert!(req.request_hash.is_empty());
         Ok(ApprovalDecision::Approved {
             fields: vec!["billingEmail".into(), "unrequestedSecretPii".into()],
             ttl_seconds: 86_400,
@@ -333,24 +372,25 @@ impl ApprovalHook for OverbroadApprovalHook {
 fn m1_drops_unrequested_approved_fields_and_caps_ttl() {
     let profile = EntityProfile::from_json_str_strict(
         r#"{
-            "schema": "agent-foundry.entity-profile.v1",
-            "entityId": "acme-m1",
+            "schemaVersion": "agent-foundry.entity-profile.v1",
+            "entityId": "org:acme-m1",
             "kind": "organization",
             "displayName": "Acme M1",
             "fields": {
                 "billingEmail": { "tier": "gated_pii", "value": "billing@acme.example", "ttlSeconds": 120 },
-                "unrequestedSecretPii": { "tier": "gated_pii", "value": "do-not-grant@acme.example" }
+                "unrequestedSecretPii": { "tier": "gated_pii", "value": "do-not-grant@acme.example", "ttlSeconds": 900 }
             }
         }"#,
     )
     .unwrap();
     let store = Arc::new(InMemoryProfileStore::from_profiles(vec![profile]).unwrap());
-    let engine = BrokerEngine::with_hooks(store, Arc::new(OverbroadApprovalHook), None);
+    let engine = BrokerEngine::with_hooks(store, Arc::new(InspectingApprovalHook), None)
+        .with_node("node-alpha");
 
     let res = engine
         .request_fields(
             "t-m1",
-            "acme-m1",
+            "org:acme-m1",
             &["billingEmail".into()],
             "check billing",
             Some(900),
@@ -360,7 +400,9 @@ fn m1_drops_unrequested_approved_fields_and_caps_ttl() {
     assert_eq!(res.granted_fields, vec!["billingEmail".to_owned()]);
     assert_eq!(res.ttl_seconds, 120);
 
-    let view = engine.get_entity(Some("t-m1"), "acme-m1", None).unwrap();
+    let view = engine
+        .get_entity(Some("t-m1"), "org:acme-m1", None)
+        .unwrap();
     assert!(!view.fields["billingEmail"].redacted);
     assert!(view.fields["unrequestedSecretPii"].redacted);
 }
@@ -394,7 +436,7 @@ fn m2_discards_grant_when_thread_revoked_during_pending_approval() {
     let res = engine
         .request_fields(
             "t-race",
-            "acme-widgets",
+            "org:acme-widgets",
             &["billingEmail".into()],
             "race test",
             Some(300),
@@ -404,7 +446,7 @@ fn m2_discards_grant_when_thread_revoked_during_pending_approval() {
     assert!(res.granted_fields.is_empty());
 
     let view = engine
-        .get_entity(Some("t-race"), "acme-widgets", None)
+        .get_entity(Some("t-race"), "org:acme-widgets", None)
         .unwrap();
     assert!(view.fields["billingEmail"].redacted);
 }
@@ -433,28 +475,27 @@ fn secret_handoff_returns_opaque_receipt_without_plaintext() {
     let store = Arc::new(InMemoryProfileStore::from_profiles(vec![org]).unwrap());
     let engine = BrokerEngine::with_hooks(
         store,
-        Arc::new(DenyAllApprovalHook),
+        Arc::new(agent_broker_core::DenyAllApprovalHook),
         Some(Arc::new(MockHandoff)),
     );
     let receipt = engine
-        .handoff_secret("thread-1", "acme-widgets", "apiToken")
+        .handoff_secret("thread-1", "org:acme-widgets", "apiToken")
         .unwrap();
     assert_eq!(receipt.handoff_id, "hoff-1");
     assert_eq!(receipt.authority, "mock-vault");
 }
 
 #[test]
-fn l4_l5_debug_redaction_whoami_is_self_and_markdown_escaping() {
+fn l4_l5_debug_redaction_and_markdown_escaping() {
     let org = EntityProfile::from_json_str_strict(
         r#"{
-            "schema": "agent-foundry.entity-profile.v1",
-            "entityId": "escape-org",
+            "schemaVersion": "agent-foundry.entity-profile.v1",
+            "entityId": "org:escape-test",
             "kind": "organization",
             "displayName": "Acme `Inject` <!--comment-->",
-            "isSelf": true,
             "fields": {
                 "note": { "tier": "public", "value": "line1\u2028line2\u2029`code` <!--x-->" },
-                "privateEmail": { "tier": "gated_pii", "value": "super-private@example.invalid" }
+                "privateEmail": { "tier": "gated_pii", "value": "super-private@example.invalid", "ttlSeconds": 900 }
             }
         }"#,
     )
@@ -462,23 +503,6 @@ fn l4_l5_debug_redaction_whoami_is_self_and_markdown_escaping() {
     let dbg = format!("{:?}", org.fields["privateEmail"]);
     assert!(!dbg.contains("super-private@example.invalid"));
     assert!(dbg.contains("[REDACTED]"));
-
-    let non_self_person = EntityProfile::from_json_str_strict(
-        r#"{
-            "schema": "agent-foundry.entity-profile.v1",
-            "entityId": "customer-contact",
-            "kind": "person",
-            "displayName": "Random Contact",
-            "isSelf": false,
-            "fields": { "role": { "tier": "public", "value": "Buyer" } }
-        }"#,
-    )
-    .unwrap();
-    let store =
-        Arc::new(InMemoryProfileStore::from_profiles(vec![org.clone(), non_self_person]).unwrap());
-    let engine = BrokerEngine::new(store);
-    let who = engine.whoami().unwrap();
-    assert!(who.person.is_none());
 
     let md = render_startup_context(&[org], RenderFormat::Markdown, 2048).unwrap();
     assert!(!md.contains('\u{2028}'));

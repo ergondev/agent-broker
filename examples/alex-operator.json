@@ -1,11 +1,20 @@
 {
-  "schema": "agent-foundry.entity-profile.v1",
-  "entityId": "alex-operator",
+  "schemaVersion": "agent-foundry.entity-profile.v1",
+  "entityId": "person:alex-operator",
   "kind": "person",
   "displayName": "Alex Operator",
   "aliases": ["alex"],
-  "revision": "rev-1",
-  "isSelf": true,
+  "relationships": [
+    {
+      "type": "member_of",
+      "targetEntityId": "org:acme-widgets"
+    }
+  ],
+  "metadata": {
+    "locale": "en-GB",
+    "updatedAt": "2026-12-30T00:00:00Z",
+    "sources": ["profile:manual"]
+  },
   "fields": {
     "role": {
       "tier": "public",

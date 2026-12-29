@@ -2,14 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::BrokerError;
 use crate::model::{
-    DEFAULT_GATED_TTL_SECONDS, EntityKind, EntityProfile, FieldTier, ProfileField,
-    validate_identifier, validate_reason, validate_ttl_seconds,
+    DEFAULT_GATED_TTL_SECONDS, EntityKind, EntityMetadata, EntityProfile, EntityRelationship,
+    FieldTier, ProfileField, validate_entity_id, validate_field_key, validate_identifier,
+    validate_reason, validate_ttl_seconds,
 };
 use crate::traits::{
     ApprovalDecision, ApprovalHook, ApprovalRequest, ApprovalSubject, ApprovalTarget,
@@ -34,8 +35,8 @@ pub struct EntitySummary {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relationships: Vec<EntityRelationship>,
 }
 
 /// Field projection returned in an [`EntityView`].
@@ -65,8 +66,10 @@ pub struct EntityView {
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relationships: Vec<EntityRelationship>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<String>,
+    pub metadata: Option<EntityMetadata>,
     pub fields: BTreeMap<String, FieldView>,
 }
 
@@ -102,6 +105,9 @@ pub struct BrokerEngine {
     store: Arc<dyn ProfileStore>,
     approval: Arc<dyn ApprovalHook>,
     secret_handoff: Option<Arc<dyn SecretHandoffHook>>,
+    self_organization_id: Option<String>,
+    self_person_id: Option<String>,
+    node: String,
     state: Mutex<GrantState>,
 }
 
@@ -121,32 +127,56 @@ impl BrokerEngine {
             store,
             approval,
             secret_handoff,
+            self_organization_id: None,
+            self_person_id: None,
+            node: "local".into(),
             state: Mutex::new(GrantState::default()),
         }
     }
 
-    /// Return Tier 1 `organization` and `person` summaries.
-    ///
-    /// `person` is returned ONLY when explicitly marked `isSelf: true` so arbitrary customer
-    /// or contact person records are never mistaken for the local operator.
+    /// Configure explicit self entity IDs used by [`Self::whoami`] and startup context ordering.
+    pub fn with_self_ids(
+        mut self,
+        self_organization_id: Option<String>,
+        self_person_id: Option<String>,
+    ) -> Self {
+        self.self_organization_id = self_organization_id;
+        self.self_person_id = self_person_id;
+        self
+    }
+
+    /// Configure the node identifier populated on [`ApprovalSubject::node`].
+    pub fn with_node(mut self, node: impl Into<String>) -> Self {
+        self.node = node.into();
+        self
+    }
+
+    /// Return Tier 1 `organization` and `person` summaries ONLY when explicitly configured
+    /// via [`Self::with_self_ids`] (never falls back to arbitrary entities).
     pub fn whoami(&self) -> Result<WhoAmI, BrokerError> {
-        let all = self.store.list(None)?;
-        let organization = all
-            .iter()
-            .find(|p| p.kind == EntityKind::Organization && p.is_self)
-            .or_else(|| all.iter().find(|p| p.kind == EntityKind::Organization))
-            .map(Self::tier1_only_view);
-        let person = all
-            .iter()
-            .find(|p| p.kind == EntityKind::Person && p.is_self)
-            .map(Self::tier1_only_view);
+        let organization = match self.self_organization_id.as_deref() {
+            Some(id) => match self.store.get(id) {
+                Ok(p) if p.kind == EntityKind::Organization => Some(Self::tier1_only_view(&p)),
+                Ok(_) | Err(BrokerError::NotFound(_)) => None,
+                Err(e) => return Err(e),
+            },
+            None => None,
+        };
+        let person = match self.self_person_id.as_deref() {
+            Some(id) => match self.store.get(id) {
+                Ok(p) if p.kind == EntityKind::Person => Some(Self::tier1_only_view(&p)),
+                Ok(_) | Err(BrokerError::NotFound(_)) => None,
+                Err(e) => return Err(e),
+            },
+            None => None,
+        };
         Ok(WhoAmI {
             organization,
             person,
         })
     }
 
-    /// List entity IDs, kinds, display names, aliases, and revisions (no Tier 2/3 values).
+    /// List entity IDs, kinds, display names, aliases, and relationships (no Tier 2/3 values).
     pub fn list_entities(
         &self,
         kind_filter: Option<EntityKind>,
@@ -159,7 +189,7 @@ impl BrokerEngine {
                 kind: p.kind,
                 display_name: p.display_name,
                 aliases: p.aliases,
-                revision: p.revision,
+                relationships: p.relationships,
             })
             .collect())
     }
@@ -242,7 +272,8 @@ impl BrokerEngine {
             kind: profile.kind,
             display_name: profile.display_name,
             aliases: profile.aliases,
-            revision: profile.revision,
+            relationships: profile.relationships,
+            metadata: profile.metadata,
             fields,
         })
     }
@@ -258,7 +289,7 @@ impl BrokerEngine {
         ttl_seconds: Option<u64>,
     ) -> Result<RequestFieldsResult, BrokerError> {
         validate_identifier("threadId", thread_id)?;
-        validate_identifier("entityId", entity_id)?;
+        validate_entity_id(entity_id)?;
         validate_reason(reason)?;
         if fields.is_empty() {
             return Err(BrokerError::InvalidArgument(
@@ -273,7 +304,7 @@ impl BrokerEngine {
         validate_ttl_seconds("ttlSeconds", min_effective_ttl)?;
 
         for field_name in fields {
-            validate_identifier("field", field_name)?;
+            validate_field_key(field_name)?;
             let field = profile
                 .fields
                 .get(field_name)
@@ -320,9 +351,15 @@ impl BrokerEngine {
                 .unwrap_or(0)
         };
 
+        let expires_at = format_rfc3339_utc(
+            SystemTime::now()
+                .checked_add(Duration::from_secs(min_effective_ttl))
+                .unwrap_or(SystemTime::now()),
+        );
         let req = ApprovalRequest {
             schema_version: 1,
             approval_id: approval_id.clone(),
+            request_hash: String::new(),
             action: "access_grant".into(),
             grant_scope: "same_thread".into(),
             title: format!("Access gated PII on {entity_id}"),
@@ -331,7 +368,9 @@ impl BrokerEngine {
                 gated_to_request.join(", ")
             ),
             reason: reason.to_owned(),
+            expires_at,
             subject: ApprovalSubject {
+                node: self.node.clone(),
                 thread: thread_id.to_owned(),
             },
             target: ApprovalTarget {
@@ -407,8 +446,8 @@ impl BrokerEngine {
         field_name: &str,
     ) -> Result<SecretHandoffReceipt, BrokerError> {
         validate_identifier("threadId", thread_id)?;
-        validate_identifier("entityId", entity_id)?;
-        validate_identifier("field", field_name)?;
+        validate_entity_id(entity_id)?;
+        validate_field_key(field_name)?;
 
         let hook = self.secret_handoff.as_ref().ok_or_else(|| {
             BrokerError::SecretHandoff("no secret handoff hook configured".into())
@@ -439,13 +478,13 @@ impl BrokerEngine {
         ttl_seconds: u64,
     ) -> Result<(), BrokerError> {
         validate_identifier("threadId", thread_id)?;
-        validate_identifier("entityId", entity_id)?;
+        validate_entity_id(entity_id)?;
         validate_ttl_seconds("ttlSeconds", ttl_seconds)?;
 
         let profile = self.store.get(entity_id)?;
         let mut to_grant: Vec<(String, u64)> = Vec::with_capacity(fields.len());
         for field_name in fields {
-            validate_identifier("field", field_name)?;
+            validate_field_key(field_name)?;
             let field: &ProfileField = profile
                 .fields
                 .get(field_name)
@@ -554,10 +593,36 @@ impl BrokerEngine {
             kind: profile.kind,
             display_name: profile.display_name.clone(),
             aliases: profile.aliases.clone(),
-            revision: profile.revision.clone(),
+            relationships: profile.relationships.clone(),
+            metadata: profile.metadata.clone(),
             fields,
         }
     }
+}
+
+fn format_rfc3339_utc(time: SystemTime) -> String {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
 /// Generate an unpredictable unique approval ID (`broker_req_<32 lowercase hex chars>`)
@@ -606,12 +671,12 @@ mod tests {
     fn expired_grant_is_evicted_and_redacted() {
         let org = EntityProfile::from_json_str_strict(
             r#"{
-                "schema": "agent-foundry.entity-profile.v1",
+                "schemaVersion": "agent-foundry.entity-profile.v1",
                 "entityId": "exp-org",
                 "kind": "organization",
                 "displayName": "Expiry Org",
                 "fields": {
-                    "email": { "tier": "gated_pii", "value": "exp@acme.example" }
+                    "email": { "tier": "gated_pii", "value": "exp@acme.example", "ttlSeconds": 900 }
                 }
             }"#,
         )
@@ -644,7 +709,7 @@ mod tests {
     fn grant_enforces_per_field_ttl_cap() {
         let org = EntityProfile::from_json_str_strict(
             r#"{
-                "schema": "agent-foundry.entity-profile.v1",
+                "schemaVersion": "agent-foundry.entity-profile.v1",
                 "entityId": "cap-org",
                 "kind": "organization",
                 "displayName": "Cap Org",

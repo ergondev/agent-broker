@@ -5,7 +5,7 @@ use std::process::Command;
 fn cli_validate_does_not_leak_wrong_typed_tier_values() {
     let tmp = std::env::temp_dir().join(format!("agent-broker-cli-h1-{}.json", std::process::id()));
     let payload = r#"{
-        "schema": "agent-foundry.entity-profile.v1",
+        "schemaVersion": "agent-foundry.entity-profile.v1",
         "entityId": "cli-leak",
         "kind": "person",
         "displayName": "CLI Leak",

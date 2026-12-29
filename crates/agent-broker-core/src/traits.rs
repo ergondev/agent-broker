@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::BrokerError;
 use crate::model::{
     DEFAULT_GATED_TTL_SECONDS, EntityKind, EntityProfile, MAX_PROFILE_BYTES, MAX_STORE_TOTAL_BYTES,
-    ValidatorConfig, validate_identifier, validate_ttl_seconds,
+    ValidatorConfig, validate_entity_id, validate_ttl_seconds,
 };
 
 /// Maximum number of JSON profile files read from a single store directory.
@@ -51,8 +51,9 @@ impl FileProfileStore {
                 "store path must not be empty".into(),
             ));
         }
-        // Strip trailing path separators so symlink_metadata inspects the symlink itself, not its target.
-        let normalized = strip_trailing_slashes(raw);
+        // Strip trailing path separators and `.` segments (e.g. `link/`, `link/.`, `link/./`)
+        // so symlink_metadata inspects the symlink itself, not its target directory (N1).
+        let normalized = strip_trailing_slashes_and_dots(raw);
         let meta = fs::symlink_metadata(&normalized)
             .map_err(|_| BrokerError::Io("unable to stat store directory".into()))?;
         if meta.file_type().is_symlink() {
@@ -164,21 +165,37 @@ impl FileProfileStore {
     }
 }
 
-fn strip_trailing_slashes(path: &Path) -> PathBuf {
+fn strip_trailing_slashes_and_dots(path: &Path) -> PathBuf {
     #[cfg(unix)]
     {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         let bytes = path.as_os_str().as_bytes();
         let mut end = bytes.len();
-        while end > 1 && bytes[end - 1] == b'/' {
-            end -= 1;
+        loop {
+            while end > 1 && bytes[end - 1] == b'/' {
+                end -= 1;
+            }
+            if end >= 2 && bytes[end - 1] == b'.' && bytes[end - 2] == b'/' {
+                end -= 2;
+                continue;
+            }
+            break;
+        }
+        if end == 0 && !bytes.is_empty() && bytes[0] == b'/' {
+            end = 1;
         }
         PathBuf::from(OsStr::from_bytes(&bytes[..end]))
     }
     #[cfg(not(unix))]
     {
-        path.to_path_buf()
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            if !matches!(comp, Component::CurDir) || out.as_os_str().is_empty() {
+                out.push(comp);
+            }
+        }
+        out
     }
 }
 
@@ -250,7 +267,7 @@ impl ProfileStore for FileProfileStore {
     }
 
     fn get(&self, entity_id: &str) -> Result<EntityProfile, BrokerError> {
-        validate_identifier("entityId", entity_id)?;
+        validate_entity_id(entity_id)?;
         let map = self.load_all_checked()?;
         map.get(entity_id)
             .cloned()
@@ -292,7 +309,7 @@ impl ProfileStore for InMemoryProfileStore {
     }
 
     fn get(&self, entity_id: &str) -> Result<EntityProfile, BrokerError> {
-        validate_identifier("entityId", entity_id)?;
+        validate_entity_id(entity_id)?;
         self.profiles
             .get(entity_id)
             .cloned()
@@ -300,13 +317,17 @@ impl ProfileStore for InMemoryProfileStore {
     }
 }
 
-/// Structured approval request compatible with `agent-resource.approval-contract.v1`.
+/// Structured approval request aligned with `agent-resource.approval-contract.v1`
+/// (`StructuredApprovalRequest`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
     /// Contract schema version (always `1`).
     pub schema_version: u32,
     /// Unpredictable approval identifier (`broker_req_<32 hex chars>`).
     pub approval_id: String,
+    /// Canonical SHA-256 hex digest of the request payload (empty string before external hashing).
+    #[serde(default)]
+    pub request_hash: String,
     /// Action kind (`access_grant` for Tier 2 PII access).
     pub action: String,
     /// Grant scope (`same_thread`).
@@ -317,15 +338,20 @@ pub struct ApprovalRequest {
     pub summary: String,
     /// Caller-supplied justification (validated, bounded, no control/bidi chars).
     pub reason: String,
-    /// Subject metadata containing the requesting thread ID.
+    /// RFC 3339 UTC timestamp when this request expires.
+    pub expires_at: String,
+    /// Subject metadata containing node and requesting thread ID.
     pub subject: ApprovalSubject,
     /// Target entity, requested field names, and requested TTL.
     pub target: ApprovalTarget,
 }
 
-/// Subject block for an [`ApprovalRequest`].
+/// Subject block for an [`ApprovalRequest`] (`agent-resource.approval-contract.v1`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApprovalSubject {
+    /// Host or logical node identifier (required by `approval-contract-v1`).
+    pub node: String,
+    /// Requesting thread ID.
     pub thread: String,
 }
 

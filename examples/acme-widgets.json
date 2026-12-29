@@ -1,11 +1,14 @@
 {
-  "schema": "agent-foundry.entity-profile.v1",
-  "entityId": "acme-widgets",
+  "schemaVersion": "agent-foundry.entity-profile.v1",
+  "entityId": "org:acme-widgets",
   "kind": "organization",
   "displayName": "Acme Widgets",
   "aliases": ["acme", "acme-inc"],
-  "revision": "rev-1",
-  "isSelf": true,
+  "metadata": {
+    "locale": "en-GB",
+    "updatedAt": "2026-12-30T00:00:00Z",
+    "sources": ["registry:primary"]
+  },
   "fields": {
     "domain": {
       "tier": "public",
