@@ -178,8 +178,8 @@ fn run() -> Result<(), BrokerError> {
                         println!("{} [{}] {}", view.entity_id, view.kind, view.display_name);
                         for (k, field) in view.fields {
                             if field.redacted {
-                                if let Some(sref) = field.secret_ref {
-                                    println!("  {k} (secret_ref): {sref}");
+                                if field.present == Some(true) {
+                                    println!("  {k} (secret_ref): [PRESENT, REDACTED]");
                                 } else {
                                     println!("  {k} ({}): [REDACTED]", field.tier.as_str());
                                 }

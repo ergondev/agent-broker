@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use agent_broker_core::{BrokerEngine, EntityProfile, InMemoryProfileStore};
-use agent_broker_mcp::handle_raw_request;
+use agent_broker_mcp::{MAX_FRAME_BYTES, handle_raw_request, handle_raw_request_with_thread};
 use serde_json::json;
 
 fn test_engine() -> BrokerEngine {
@@ -44,7 +44,7 @@ fn initializes_and_lists_all_four_tools() {
 }
 
 #[test]
-fn enforces_fail_closed_and_deny_never_print() {
+fn enforces_fail_closed_h2_redaction_and_deny_never_print() {
     let engine = test_engine();
 
     let get = handle_raw_request(
@@ -65,6 +65,9 @@ fn enforces_fail_closed_and_deny_never_print() {
     assert_eq!(sc["fields"]["domain"]["value"], "acme.example");
     assert_eq!(sc["fields"]["billingEmail"]["redacted"], true);
     assert!(sc["fields"]["billingEmail"].get("value").is_none());
+    assert_eq!(sc["fields"]["apiToken"]["present"], true);
+    assert_eq!(sc["fields"]["apiToken"]["redacted"], true);
+    assert!(!get.to_string().contains("vault://acme/api-token"));
 
     let denied = handle_raw_request(
         &engine,
@@ -113,4 +116,81 @@ fn enforces_fail_closed_and_deny_never_print() {
             .unwrap()
             .contains("DENY_NEVER_PRINT")
     );
+}
+
+#[test]
+fn m4_rejects_mismatched_bound_thread_id_and_l1_strict_types() {
+    let engine = test_engine();
+
+    let mismatch = handle_raw_request_with_thread(
+        &engine,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "context_entity_get",
+                "arguments": { "entity_id": "acme-widgets", "thread_id": "other-thread" }
+            }
+        })
+        .to_string(),
+        Some("pinned-thread"),
+    )
+    .unwrap();
+    assert_eq!(mismatch["result"]["isError"], true);
+    assert!(
+        mismatch["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("INVALID_ARGUMENT")
+    );
+
+    let bad_ttl = handle_raw_request(
+        &engine,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "context_request_fields",
+                "arguments": {
+                    "thread_id": "t-1",
+                    "entity_id": "acme-widgets",
+                    "fields": ["billingEmail"],
+                    "ttl_seconds": "not-a-number"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(bad_ttl["result"]["isError"], true);
+
+    let bad_fields = handle_raw_request(
+        &engine,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "context_request_fields",
+                "arguments": {
+                    "thread_id": "t-1",
+                    "entity_id": "acme-widgets",
+                    "fields": ["billingEmail", 42]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(bad_fields["result"]["isError"], true);
+
+    let bad_parse = handle_raw_request(&engine, r#"{"bad": "sk-live-secret-parse" "#).unwrap();
+    assert_eq!(bad_parse["error"]["code"], -32700);
+    assert!(!bad_parse.to_string().contains("sk-live-secret-parse"));
+
+    let huge = "x".repeat(MAX_FRAME_BYTES + 1);
+    let too_big = handle_raw_request(&engine, &huge).unwrap();
+    assert_eq!(too_big["error"]["code"], -32600);
 }

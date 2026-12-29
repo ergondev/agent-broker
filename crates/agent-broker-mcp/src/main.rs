@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use agent_broker_core::{BrokerEngine, BrokerError, FileProfileStore, redact_error_message};
+use agent_broker_core::{
+    BrokerEngine, BrokerError, FileProfileStore, redact_error_message, validate_identifier,
+};
 
 fn main() -> ExitCode {
     match run() {
@@ -21,6 +23,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), BrokerError> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut store_dir = env::var_os("AGENT_BROKER_STORE_DIR").map(PathBuf::from);
+    let mut bound_thread_id = env::var("AGENT_BROKER_THREAD_ID").ok();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -31,13 +34,22 @@ fn run() -> Result<(), BrokerError> {
                 })?;
                 store_dir = Some(PathBuf::from(val));
             }
-            other => {
-                return Err(BrokerError::InvalidArgument(format!(
-                    "unknown argument `{other}`"
-                )));
+            "--thread-id" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    BrokerError::InvalidArgument("--thread-id requires an identifier".into())
+                })?;
+                bound_thread_id = Some(val.clone());
+            }
+            _ => {
+                return Err(BrokerError::InvalidArgument("unknown argument".into()));
             }
         }
         i += 1;
+    }
+
+    if let Some(ref tid) = bound_thread_id {
+        validate_identifier("thread_id", tid)?;
     }
 
     let dir = store_dir.ok_or_else(|| {
@@ -48,6 +60,6 @@ fn run() -> Result<(), BrokerError> {
     let store = FileProfileStore::open(dir)?;
     // Fail-closed default: DenyAllApprovalHook.
     let engine = BrokerEngine::new(Arc::new(store));
-    agent_broker_mcp::run_stdio(&engine)
-        .map_err(|err| BrokerError::Io(format!("stdio server error: {err}")))
+    agent_broker_mcp::run_stdio_with_thread(&engine, bound_thread_id.as_deref())
+        .map_err(|_| BrokerError::Io("stdio server error".into()))
 }

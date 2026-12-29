@@ -26,12 +26,16 @@ cargo run -p agent-broker-cli -- --store examples whoami
 # Render bounded Tier 1 startup context
 cargo run -p agent-broker-cli -- --store examples render --format markdown --max-bytes 2048
 
-# Inspect an entity (Tier 2 is redacted without a grant; Tier 3 shows opaque secretRef only)
+# Inspect an entity (Tier 2 is redacted without a grant; Tier 3 shows redacted presence metadata only)
 cargo run -p agent-broker-cli -- --store examples --json entity get acme-widgets
 
-# Start the stdio MCP server
-AGENT_BROKER_STORE_DIR=examples cargo run -p agent-broker-mcp
+# Start the stdio MCP server (bind one thread ID per process when using real approval hooks)
+AGENT_BROKER_STORE_DIR=examples AGENT_BROKER_THREAD_ID=thread-1 cargo run -p agent-broker-mcp
 ```
+
+## Thread binding
+
+When deploying `agent-broker-mcp` with a real `ApprovalHook`, run **one MCP server process per thread** and pin its identity via `--thread-id <id>` or `AGENT_BROKER_THREAD_ID`. Caller-supplied `thread_id` mismatches are rejected with `INVALID_ARGUMENT`.
 
 ## License
 
