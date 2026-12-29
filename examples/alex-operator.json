@@ -1,0 +1,24 @@
+{
+  "schema": "agent-foundry.entity-profile.v1",
+  "entityId": "alex-operator",
+  "kind": "person",
+  "displayName": "Alex Operator",
+  "aliases": ["alex"],
+  "revision": "rev-1",
+  "isSelf": true,
+  "fields": {
+    "role": {
+      "tier": "public",
+      "value": "Platform Engineer"
+    },
+    "timezone": {
+      "tier": "public",
+      "value": "UTC"
+    },
+    "personalPhone": {
+      "tier": "gated_pii",
+      "value": "+1-555-0199",
+      "ttlSeconds": 300
+    }
+  }
+}
