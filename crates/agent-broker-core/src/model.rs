@@ -653,7 +653,7 @@ fn validate_text(
     Ok(())
 }
 
-fn is_forbidden_text_char(c: char) -> bool {
+pub(crate) fn is_forbidden_text_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

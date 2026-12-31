@@ -6,18 +6,31 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::BrokerError;
+use crate::model::{is_forbidden_text_char, validate_identifier};
 
 /// Canonical schema identifier for `ProjectSecretNamespaceV1`.
-pub const PROJECT_SECRET_NAMESPACE_SCHEMA_V1: &str = "agent-broker.project-secret-namespace.v1";
+pub const PROJECT_SECRET_NAMESPACE_SCHEMA_V1: &str = "agent-foundry.project-secret-namespace.v1";
 
 /// Access policy identifier that permits standing project-orchestrator access.
 pub const STANDING_PROJECT_ACCESS_POLICY: &str = "bootstrap_once_standing_project_access";
 
+/// Access policy identifier that requires explicit approval on every request.
+pub const PER_REQUEST_APPROVAL_POLICY: &str = "per_request_approval";
+
 /// Default maximum delegation depth from the project orchestrator.
 pub const DEFAULT_MAX_DELEGATION_DEPTH: u32 = 2;
 
+/// Maximum permitted delegation depth from the project orchestrator.
+pub const MAX_DELEGATION_DEPTH: u32 = 16;
+
+/// Maximum number of entries permitted in `sharedReadOnlyRefs`.
+pub const MAX_SHARED_READ_ONLY_REFS: usize = 32;
+
+/// Maximum permitted grant generation (`2^53 - 1`, IEEE-754 safe integer).
+pub const MAX_GRANT_GENERATION: u64 = 9_007_199_254_740_991;
+
 /// Maximum length for repository identifiers (`<org>/<repo>`).
-pub const MAX_REPOSITORY_LEN: usize = 256;
+pub const MAX_REPOSITORY_LEN: usize = 200;
 
 /// Maximum length for namespace and secret reference strings.
 pub const MAX_REF_LEN: usize = 512;
@@ -52,20 +65,20 @@ impl fmt::Display for NamespaceAction {
 }
 
 /// Access policy governing a [`ProjectSecretNamespaceV1`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NamespaceAccessPolicy {
     /// Standing access granted once bootstrapped to the owning project orchestrator.
     BootstrapOnceStandingProjectAccess,
-    /// Explicit deny-all / manual-only policy.
-    ExplicitApprovalOnly,
+    /// Explicit per-request approval required for every operation.
+    PerRequestApproval,
 }
 
 impl NamespaceAccessPolicy {
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::BootstrapOnceStandingProjectAccess => STANDING_PROJECT_ACCESS_POLICY,
-            Self::ExplicitApprovalOnly => "explicit_approval_only",
+            Self::PerRequestApproval => PER_REQUEST_APPROVAL_POLICY,
         }
     }
 }
@@ -76,25 +89,58 @@ impl fmt::Display for NamespaceAccessPolicy {
     }
 }
 
-/// Vendor-neutral project secret namespace configuration.
+/// Allowed principal binding and delegation bounds for a [`ProjectSecretNamespaceV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AllowedPrincipalsV1 {
+    pub orchestrator_project: String,
+    pub inherit_to_delegated_workers: bool,
+    pub max_delegation_depth: u32,
+}
+
+impl AllowedPrincipalsV1 {
+    /// Validate delegation bounds consistency.
+    pub fn validate(&self, repository: &str) -> Result<(), BrokerError> {
+        validate_repository(&self.orchestrator_project)
+            .map_err(|_| BrokerError::Forbidden("invalid orchestratorProject".into()))?;
+        if self.orchestrator_project != repository {
+            return Err(BrokerError::Forbidden(
+                "orchestratorProject must equal repository".into(),
+            ));
+        }
+        if self.max_delegation_depth > MAX_DELEGATION_DEPTH {
+            return Err(BrokerError::Validation(format!(
+                "maxDelegationDepth must be <= {MAX_DELEGATION_DEPTH}"
+            )));
+        }
+        if !self.inherit_to_delegated_workers && self.max_delegation_depth != 0 {
+            return Err(BrokerError::Validation(
+                "maxDelegationDepth must be 0 when inheritToDelegatedWorkers is false".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Vendor-neutral project secret namespace configuration (`agent-foundry.project-secret-namespace.v1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectSecretNamespaceV1 {
     pub schema_version: String,
-    pub repository: String,
     pub namespace: String,
-    pub access_policy: String,
-    #[serde(default = "default_max_delegation_depth")]
-    pub max_delegation_depth: u32,
-    pub grant_generation: u64,
-    #[serde(default)]
-    pub revoked: bool,
+    pub repository: String,
+    pub access_policy: NamespaceAccessPolicy,
+    pub allowed_principals: AllowedPrincipalsV1,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_read_only_refs: Vec<String>,
-}
-
-fn default_max_delegation_depth() -> u32 {
-    DEFAULT_MAX_DELEGATION_DEPTH
+    pub grant_generation: u64,
+    pub bootstrap_approval_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub revoked: bool,
 }
 
 impl ProjectSecretNamespaceV1 {
@@ -104,22 +150,31 @@ impl ProjectSecretNamespaceV1 {
     }
 
     /// Construct a new active standing-access namespace with default delegation depth (2).
-    pub fn new_standing(repository: impl Into<String>, shared_read_only_refs: Vec<String>) -> Self {
+    pub fn new_standing(
+        repository: impl Into<String>,
+        bootstrap_approval_id: impl Into<String>,
+        shared_read_only_refs: Vec<String>,
+    ) -> Self {
         let repository = repository.into();
         let namespace = Self::expected_namespace(&repository);
         Self {
             schema_version: PROJECT_SECRET_NAMESPACE_SCHEMA_V1.to_string(),
-            repository,
             namespace,
-            access_policy: STANDING_PROJECT_ACCESS_POLICY.to_string(),
-            max_delegation_depth: DEFAULT_MAX_DELEGATION_DEPTH,
-            grant_generation: 1,
-            revoked: false,
+            allowed_principals: AllowedPrincipalsV1 {
+                orchestrator_project: repository.clone(),
+                inherit_to_delegated_workers: true,
+                max_delegation_depth: DEFAULT_MAX_DELEGATION_DEPTH,
+            },
+            repository,
+            access_policy: NamespaceAccessPolicy::BootstrapOnceStandingProjectAccess,
             shared_read_only_refs,
+            grant_generation: 1,
+            bootstrap_approval_id: bootstrap_approval_id.into(),
+            revoked: false,
         }
     }
 
-    /// Validate schema version, repository slug, namespace invariant, and reference strings.
+    /// Validate schema version, repository slug, namespace invariant, principals, and reference strings.
     pub fn validate(&self) -> Result<(), BrokerError> {
         if self.schema_version != PROJECT_SECRET_NAMESPACE_SCHEMA_V1 {
             return Err(BrokerError::Validation(format!(
@@ -133,20 +188,26 @@ impl ProjectSecretNamespaceV1 {
                 "namespace must equal `{expected_ns}`"
             )));
         }
-        if self.access_policy.trim().is_empty() || self.access_policy.chars().any(char::is_control)
-        {
+        self.allowed_principals.validate(&self.repository)?;
+        validate_identifier("bootstrapApprovalId", &self.bootstrap_approval_id)?;
+        if self.bootstrap_approval_id.contains("..") {
             return Err(BrokerError::Validation(
-                "accessPolicy must be non-empty and contain no control characters".into(),
+                "bootstrapApprovalId must not contain `..`".into(),
             ));
         }
-        if self.grant_generation == 0 {
-            return Err(BrokerError::Validation(
-                "grantGeneration must be >= 1".into(),
-            ));
+        if self.grant_generation == 0 || self.grant_generation > MAX_GRANT_GENERATION {
+            return Err(BrokerError::Validation(format!(
+                "grantGeneration must be in 1..={MAX_GRANT_GENERATION}"
+            )));
+        }
+        if self.shared_read_only_refs.len() > MAX_SHARED_READ_ONLY_REFS {
+            return Err(BrokerError::Validation(format!(
+                "sharedReadOnlyRefs must contain at most {MAX_SHARED_READ_ONLY_REFS} entries"
+            )));
         }
         let mut seen = BTreeSet::new();
         for ref_name in &self.shared_read_only_refs {
-            validate_ref_name("sharedReadOnlyRefs", ref_name)?;
+            validate_shared_read_only_ref(ref_name)?;
             if !seen.insert(ref_name.as_str()) {
                 return Err(BrokerError::Validation(
                     "duplicate entry in sharedReadOnlyRefs".into(),
@@ -158,24 +219,46 @@ impl ProjectSecretNamespaceV1 {
 
     /// Increment `grant_generation`, immediately invalidating all prior standing tokens.
     pub fn rotate_generation(&mut self) -> Result<u64, BrokerError> {
-        self.grant_generation = self
+        let next = self
             .grant_generation
             .checked_add(1)
             .ok_or_else(|| BrokerError::Validation("grantGeneration overflow".into()))?;
+        if next > MAX_GRANT_GENERATION {
+            return Err(BrokerError::Validation(format!(
+                "grantGeneration must be in 1..={MAX_GRANT_GENERATION}"
+            )));
+        }
+        self.grant_generation = next;
         Ok(self.grant_generation)
     }
 
     /// Revoke the namespace and increment `grant_generation` so prior tokens cannot replay.
+    ///
+    /// Sets `revoked = true` before incrementing `grant_generation` so a generation overflow
+    /// cannot leave the namespace active.
     pub fn revoke(&mut self) -> Result<u64, BrokerError> {
         self.revoked = true;
         self.rotate_generation()
     }
 
-    /// Return `true` if `secret_ref` is listed as a shared read-only reference.
+    /// Return `true` if `secret_ref` exactly matches a listed `sharedReadOnlyRefs` entry
+    /// (`org:<org>/<name>`) or is a direct/nested child key under it (`org:<org>/<name>/<key>`).
     pub fn is_shared_read_only(&self, secret_ref: &str) -> bool {
-        self.shared_read_only_refs
-            .iter()
-            .any(|r| r == secret_ref)
+        self.shared_read_only_refs.iter().any(|entry| {
+            secret_ref == entry
+                || secret_ref
+                    .strip_prefix(entry.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    /// Return `true` if `secret_ref` is strictly equal to `app:<repository>` or a child key
+    /// under `app:<repository>/<key>`.
+    pub fn is_owned_app_ref(&self, secret_ref: &str) -> bool {
+        secret_ref == self.namespace
+            || secret_ref
+                .strip_prefix(self.namespace.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
     }
 }
 
@@ -185,19 +268,38 @@ impl ProjectSecretNamespaceV1 {
 pub struct CallerProvenance {
     pub caller_id: String,
     pub orchestrator_project: String,
+    pub thread_id: String,
     pub delegation_depth: u32,
     pub grant_generation: u64,
+    /// Required Unix epoch timestamp (seconds) after which this provenance expires.
+    pub expires_at: u64,
 }
 
 impl CallerProvenance {
     /// Validate caller provenance fields before authorization evaluation.
+    ///
+    /// Empty or malformed `orchestratorProject` returns [`BrokerError::Forbidden`] (403)
+    /// so authorization always fails closed on untrusted caller identity.
     pub fn validate(&self) -> Result<(), BrokerError> {
-        if self.caller_id.trim().is_empty() || self.caller_id.chars().any(char::is_control) {
+        validate_identifier("callerId", &self.caller_id)?;
+        if self.caller_id.contains("..") {
             return Err(BrokerError::Validation(
-                "callerId must be non-empty and contain no control characters".into(),
+                "callerId must not contain `..`".into(),
             ));
         }
-        validate_repository(&self.orchestrator_project)?;
+        validate_identifier("threadId", &self.thread_id)?;
+        if self.thread_id.contains("..") {
+            return Err(BrokerError::Validation(
+                "threadId must not contain `..`".into(),
+            ));
+        }
+        validate_repository(&self.orchestrator_project)
+            .map_err(|_| BrokerError::Forbidden("invalid or empty orchestratorProject".into()))?;
+        if self.expires_at == 0 {
+            return Err(BrokerError::Forbidden(
+                "caller provenance expiresAt must be non-zero".into(),
+            ));
+        }
         Ok(())
     }
 }
@@ -212,21 +314,31 @@ pub struct AuthorizationGrant {
     pub action: NamespaceAction,
     pub grant_generation: u64,
     pub read_only: bool,
+    pub principal: String,
+    pub thread_id: String,
+    pub issued_at: u64,
 }
 
 /// Trait enforcing project-scoped standing authorization over secret namespaces.
+///
+/// **Freshness requirement:** Callers MUST load a fresh, uncached
+/// [`ProjectSecretNamespaceV1`] record immediately before calling
+/// [`NamespaceAuthorizer::authorize`] so revocation and `grantGeneration`
+/// rotations take effect immediately without stale cache windows.
 pub trait NamespaceAuthorizer: Send + Sync {
-    /// Authorize `caller` to perform `action` on `secret_ref` within `namespace`.
+    /// Authorize `caller` to perform `action` on `secret_ref` within `namespace` at time `now`
+    /// (Unix epoch seconds).
     ///
-    /// Implementations must fail closed and return [`BrokerError::Forbidden`] for any
-    /// unauthorized cross-project, revoked, stale-generation, depth-exceeded, or
-    /// read-only mutation request.
+    /// Implementations must fail closed (deny by default) and return [`BrokerError::Forbidden`]
+    /// for any unauthorized cross-project, expired, revoked, stale-generation, depth-exceeded,
+    /// unlisted-ref, or read-only mutation request.
     fn authorize(
         &self,
         namespace: &ProjectSecretNamespaceV1,
         caller: &CallerProvenance,
         secret_ref: &str,
         action: NamespaceAction,
+        now: u64,
     ) -> Result<AuthorizationGrant, BrokerError>;
 }
 
@@ -241,10 +353,19 @@ impl NamespaceAuthorizer for StandingNamespaceAuthorizer {
         caller: &CallerProvenance,
         secret_ref: &str,
         action: NamespaceAction,
+        now: u64,
     ) -> Result<AuthorizationGrant, BrokerError> {
         namespace.validate()?;
         caller.validate()?;
-        validate_ref_name("secretRef", secret_ref)?;
+
+        // Reject malformed or non-canonical secret refs fail-closed.
+        let parsed_ref = parse_canonical_secret_ref(secret_ref)?;
+
+        if caller.expires_at <= now {
+            return Err(BrokerError::Forbidden(
+                "caller provenance has expired".into(),
+            ));
+        }
 
         if namespace.revoked {
             return Err(BrokerError::Forbidden(format!(
@@ -253,7 +374,7 @@ impl NamespaceAuthorizer for StandingNamespaceAuthorizer {
             )));
         }
 
-        if namespace.access_policy != STANDING_PROJECT_ACCESS_POLICY {
+        if namespace.access_policy != NamespaceAccessPolicy::BootstrapOnceStandingProjectAccess {
             return Err(BrokerError::Forbidden(format!(
                 "namespace `{}` accessPolicy does not grant standing project access",
                 namespace.namespace
@@ -261,16 +382,20 @@ impl NamespaceAuthorizer for StandingNamespaceAuthorizer {
         }
 
         if caller.orchestrator_project != namespace.repository {
-            return Err(BrokerError::Forbidden(format!(
-                "cross-project access denied: caller project `{}` cannot access `{}`",
-                caller.orchestrator_project, namespace.repository
-            )));
+            return Err(BrokerError::Forbidden("cross-project access denied".into()));
         }
 
-        if caller.delegation_depth > namespace.max_delegation_depth {
+        if !namespace.allowed_principals.inherit_to_delegated_workers && caller.delegation_depth > 0
+        {
+            return Err(BrokerError::Forbidden(
+                "delegated worker access is disabled for this namespace".into(),
+            ));
+        }
+
+        if caller.delegation_depth > namespace.allowed_principals.max_delegation_depth {
             return Err(BrokerError::Forbidden(format!(
                 "delegation depth {} exceeds maxDelegationDepth {}",
-                caller.delegation_depth, namespace.max_delegation_depth
+                caller.delegation_depth, namespace.allowed_principals.max_delegation_depth
             )));
         }
 
@@ -281,12 +406,31 @@ impl NamespaceAuthorizer for StandingNamespaceAuthorizer {
             )));
         }
 
-        let is_shared_ro = namespace.is_shared_read_only(secret_ref);
-        if is_shared_ro && action.is_mutating() {
-            return Err(BrokerError::Forbidden(format!(
-                "sharedReadOnlyRef `{secret_ref}` does not permit `{action}` operations"
-            )));
-        }
+        // Deny by default: secret_ref MUST either be strictly under `app:<repository>`
+        // or match a listed `sharedReadOnlyRefs` entry (`org:<org>/<name>` or child key).
+        let read_only = match parsed_ref.scheme {
+            RefScheme::App => {
+                if !namespace.is_owned_app_ref(secret_ref) {
+                    return Err(BrokerError::Forbidden(
+                        "secretRef is outside the authorized project namespace".into(),
+                    ));
+                }
+                false
+            }
+            RefScheme::Org => {
+                if !namespace.is_shared_read_only(secret_ref) {
+                    return Err(BrokerError::Forbidden(
+                        "org secretRef is not listed in sharedReadOnlyRefs".into(),
+                    ));
+                }
+                if action.is_mutating() {
+                    return Err(BrokerError::Forbidden(format!(
+                        "sharedReadOnlyRef does not permit `{action}` operations"
+                    )));
+                }
+                true
+            }
+        };
 
         Ok(AuthorizationGrant {
             repository: namespace.repository.clone(),
@@ -294,21 +438,38 @@ impl NamespaceAuthorizer for StandingNamespaceAuthorizer {
             secret_ref: secret_ref.to_owned(),
             action,
             grant_generation: namespace.grant_generation,
-            read_only: is_shared_ro,
+            read_only,
+            principal: caller.caller_id.clone(),
+            thread_id: caller.thread_id.clone(),
+            issued_at: now,
         })
     }
 }
 
-/// Validate a repository identifier of the form `<org>/<repo>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefScheme {
+    App,
+    Org,
+}
+
+struct ParsedSecretRef {
+    scheme: RefScheme,
+}
+
+/// Validate a repository identifier of the form `<org>/<repo>` (lowercase ASCII).
 pub fn validate_repository(value: &str) -> Result<(), BrokerError> {
     if value.is_empty() || value.len() > MAX_REPOSITORY_LEN {
         return Err(BrokerError::Validation(format!(
             "repository length must be 1..={MAX_REPOSITORY_LEN} bytes"
         )));
     }
-    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if value
+        .chars()
+        .any(|c| is_forbidden_text_char(c) || c.is_whitespace())
+    {
         return Err(BrokerError::Validation(
-            "repository contains forbidden control or whitespace characters".into(),
+            "repository contains forbidden control, bidi, zero-width, or whitespace characters"
+                .into(),
         ));
     }
     let Some((org, repo)) = value.split_once('/') else {
@@ -321,46 +482,157 @@ pub fn validate_repository(value: &str) -> Result<(), BrokerError> {
             "repository must contain exactly one `/` with non-empty org and repo".into(),
         ));
     }
-    let valid_part = |part: &str| {
-        !part.starts_with('.')
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    if !valid_part(org) || !valid_part(repo) {
+    if !is_valid_lowercase_org(org) || !is_valid_lowercase_name(repo) {
         return Err(BrokerError::Validation(
-            "repository segments contain forbidden characters".into(),
+            "repository segments must be lowercase ASCII without traversal".into(),
         ));
     }
     Ok(())
 }
 
-fn validate_ref_name(label: &str, value: &str) -> Result<(), BrokerError> {
+/// Validate a `sharedReadOnlyRefs` entry: strict two-segment `org:<org>/<name>`.
+///
+/// Rejects `app:*` references, uppercase scheme/org/name, trailing `/`, empty segments,
+/// `.` / `..`, percent-encoding, non-ASCII/homoglyphs, and zero-width/bidi characters.
+pub fn validate_shared_read_only_ref(value: &str) -> Result<(), BrokerError> {
+    check_ref_common("sharedReadOnlyRefs", value)?;
+    let Some(rest) = value.strip_prefix("org:") else {
+        return Err(BrokerError::Validation(
+            "sharedReadOnlyRefs entries must use lowercase `org:<org>/<name>` format".into(),
+        ));
+    };
+    let Some((org, name)) = rest.split_once('/') else {
+        return Err(BrokerError::Validation(
+            "sharedReadOnlyRefs entry must have the form `org:<org>/<name>`".into(),
+        ));
+    };
+    if name.contains('/') {
+        return Err(BrokerError::Validation(
+            "sharedReadOnlyRefs entry must contain exactly two segments `org:<org>/<name>`".into(),
+        ));
+    }
+    if !is_valid_lowercase_org(org) || !is_valid_lowercase_name(name) {
+        return Err(BrokerError::Validation(
+            "sharedReadOnlyRefs segments must be lowercase ASCII without traversal".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_canonical_secret_ref(value: &str) -> Result<ParsedSecretRef, BrokerError> {
+    check_ref_common("secretRef", value)?;
+    let (scheme, rest) = if let Some(rest) = value.strip_prefix("app:") {
+        (RefScheme::App, rest)
+    } else if let Some(rest) = value.strip_prefix("org:") {
+        (RefScheme::Org, rest)
+    } else {
+        return Err(BrokerError::Forbidden(
+            "secretRef must use lowercase `app:` or `org:` scheme".into(),
+        ));
+    };
+
+    if rest.starts_with('/') || rest.ends_with('/') {
+        return Err(BrokerError::Forbidden(
+            "secretRef must not have leading or trailing `/`".into(),
+        ));
+    }
+
+    let mut segments = rest.split('/');
+    let org = segments
+        .next()
+        .ok_or_else(|| BrokerError::Forbidden("secretRef missing org segment".into()))?;
+    let name = segments
+        .next()
+        .ok_or_else(|| BrokerError::Forbidden("secretRef missing namespace/name segment".into()))?;
+
+    if !is_valid_lowercase_org(org) || !is_valid_lowercase_name(name) {
+        return Err(BrokerError::Forbidden(
+            "secretRef org and namespace segments must be lowercase ASCII without traversal".into(),
+        ));
+    }
+
+    for key_seg in segments {
+        if !is_valid_key_segment(key_seg) {
+            return Err(BrokerError::Forbidden(
+                "secretRef key segment contains forbidden characters or traversal".into(),
+            ));
+        }
+    }
+
+    Ok(ParsedSecretRef { scheme })
+}
+
+fn check_ref_common(label: &str, value: &str) -> Result<(), BrokerError> {
     if value.is_empty() || value.len() > MAX_REF_LEN {
         return Err(BrokerError::Validation(format!(
             "{label} length must be 1..={MAX_REF_LEN} bytes"
         )));
     }
-    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if !value.is_ascii() {
         return Err(BrokerError::Validation(format!(
-            "{label} contains forbidden control or whitespace characters"
+            "{label} must contain only ASCII characters"
         )));
     }
-    if value.contains(['@', '?', '#']) {
+    if value
+        .chars()
+        .any(|c| is_forbidden_text_char(c) || c.is_whitespace())
+    {
         return Err(BrokerError::Validation(format!(
-            "{label} must not contain userinfo, query, or fragment characters"
+            "{label} contains forbidden control, bidi, zero-width, or whitespace characters"
+        )));
+    }
+    if value.contains(['@', '?', '#', '%', '\\']) {
+        return Err(BrokerError::Validation(format!(
+            "{label} must not contain userinfo, query, fragment, percent-encoding, or backslash characters"
+        )));
+    }
+    if value.contains("..") {
+        return Err(BrokerError::Validation(format!(
+            "{label} must not contain `..` traversal"
         )));
     }
     Ok(())
+}
+
+fn is_valid_lowercase_org(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_valid_lowercase_name(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains("..")
+        && !seg.starts_with('.')
+        && seg.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
+}
+
+fn is_valid_key_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains("..")
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const NOW: u64 = 1_767_225_600; // 2026-01-01T00:00:00Z
+    const FUTURE: u64 = NOW + 600;
+
     fn sample_namespace() -> ProjectSecretNamespaceV1 {
         ProjectSecretNamespaceV1::new_standing(
             "acme/widgets",
+            "apr-bootstrap-001",
             vec!["org:acme/apple-distribution-cert".to_string()],
         )
     }
@@ -369,8 +641,10 @@ mod tests {
         CallerProvenance {
             caller_id: "orch-worker-1".to_string(),
             orchestrator_project: project.to_string(),
+            thread_id: "thr-123".to_string(),
             delegation_depth: depth,
             grant_generation: generation,
+            expires_at: FUTURE,
         }
     }
 
@@ -381,11 +655,25 @@ mod tests {
         let caller = sample_caller("acme/widgets", 2, 1);
 
         let grant = authz
-            .authorize(&ns, &caller, "app:acme/widgets/play-key", NamespaceAction::Read)
+            .authorize(
+                &ns,
+                &caller,
+                "app:acme/widgets/play-key",
+                NamespaceAction::Read,
+                NOW,
+            )
             .unwrap();
         assert_eq!(grant.repository, "acme/widgets");
         assert_eq!(grant.grant_generation, 1);
+        assert_eq!(grant.principal, "orch-worker-1");
+        assert_eq!(grant.thread_id, "thr-123");
+        assert_eq!(grant.issued_at, NOW);
         assert!(!grant.read_only);
+
+        let exact_ns_grant = authz
+            .authorize(&ns, &caller, "app:acme/widgets", NamespaceAction::Read, NOW)
+            .unwrap();
+        assert!(!exact_ns_grant.read_only);
 
         let ro_grant = authz
             .authorize(
@@ -393,9 +681,21 @@ mod tests {
                 &caller,
                 "org:acme/apple-distribution-cert",
                 NamespaceAction::Read,
+                NOW,
             )
             .unwrap();
         assert!(ro_grant.read_only);
+
+        let ro_child_grant = authz
+            .authorize(
+                &ns,
+                &caller,
+                "org:acme/apple-distribution-cert/APPLE_DISTRIBUTION_CERT_P12_BASE64",
+                NamespaceAction::Read,
+                NOW,
+            )
+            .unwrap();
+        assert!(ro_child_grant.read_only);
     }
 
     #[test]
@@ -404,22 +704,181 @@ mod tests {
         let ns = sample_namespace();
         let caller = sample_caller("acme/widgets", 0, 1);
 
-        assert!(authz
+        assert!(
+            authz
+                .authorize(
+                    &ns,
+                    &caller,
+                    "app:acme/widgets/api-key",
+                    NamespaceAction::Write,
+                    NOW,
+                )
+                .is_ok()
+        );
+        assert!(
+            authz
+                .authorize(
+                    &ns,
+                    &caller,
+                    "app:acme/widgets/api-key",
+                    NamespaceAction::Rotate,
+                    NOW,
+                )
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn denies_by_default_cross_project_and_unlisted_refs() {
+        let authz = StandingNamespaceAuthorizer;
+        let ns = sample_namespace();
+        let caller = sample_caller("acme/widgets", 0, 1);
+
+        for ref_name in [
+            "app:acme/other-repo/api-key",
+            "app:acme/widgets-extra/api-key",
+            "org:acme/other-cert",
+            "org:acme/apple-distribution-cert-v2",
+            "org:other/apple-distribution-cert",
+        ] {
+            let err = authz
+                .authorize(&ns, &caller, ref_name, NamespaceAction::Read, NOW)
+                .unwrap_err();
+            assert!(
+                matches!(err, BrokerError::Forbidden(_)),
+                "expected Forbidden for {ref_name}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn denies_mutating_shared_read_only_org_cert_and_child_key() {
+        let authz = StandingNamespaceAuthorizer;
+        let ns = sample_namespace();
+        let caller = sample_caller("acme/widgets", 0, 1);
+
+        for ref_name in [
+            "org:acme/apple-distribution-cert",
+            "org:acme/apple-distribution-cert/APPLE_DISTRIBUTION_CERT_P12_BASE64",
+        ] {
+            for action in [NamespaceAction::Write, NamespaceAction::Rotate] {
+                let err = authz
+                    .authorize(&ns, &caller, ref_name, action, NOW)
+                    .unwrap_err();
+                assert!(
+                    matches!(err, BrokerError::Forbidden(_)),
+                    "expected Forbidden for {action} on {ref_name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_non_canonical_and_traversal_secret_refs() {
+        let authz = StandingNamespaceAuthorizer;
+        let ns = sample_namespace();
+        let caller = sample_caller("acme/widgets", 0, 1);
+
+        for bad in [
+            "app:acme/widgets/",
+            "app:acme/widgets//key",
+            "app:acme/widgets/./key",
+            "app:acme/widgets/../other/key",
+            "app:acme/widgets/%2e%2e/other/key",
+            "app:acme/widgets/%2E%2E/other/key",
+            "APP:acme/widgets/key",
+            "ORG:acme/apple-distribution-cert",
+            "org:ACME/apple-distribution-cert",
+            "org:acme/apple-distribution-cert/",
+            "app:\u{0430}cme/widgets/key",  // Cyrillic 'а'
+            "app:acme/widgets/key\u{200B}", // zero-width space
+            "app:acme/widgets/key\u{202E}", // bidi override
+        ] {
+            assert!(
+                authz
+                    .authorize(&ns, &caller, bad, NamespaceAction::Read, NOW)
+                    .is_err(),
+                "expected secretRef to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_caller_id_and_empty_orchestrator_project() {
+        let authz = StandingNamespaceAuthorizer;
+        let ns = sample_namespace();
+
+        let mut bad_proj = sample_caller("", 0, 1);
+        let err = authz
+            .authorize(
+                &ns,
+                &bad_proj,
+                "app:acme/widgets/k",
+                NamespaceAction::Read,
+                NOW,
+            )
+            .unwrap_err();
+        assert!(matches!(err, BrokerError::Forbidden(_)));
+
+        bad_proj.orchestrator_project = "not-a-repo".to_string();
+        let err = authz
+            .authorize(
+                &ns,
+                &bad_proj,
+                "app:acme/widgets/k",
+                NamespaceAction::Read,
+                NOW,
+            )
+            .unwrap_err();
+        assert!(matches!(err, BrokerError::Forbidden(_)));
+
+        for bad_id in [
+            "worker..1",
+            "worker%2e1",
+            "worker\u{200B}1",
+            "\u{0430}gent",
+            "worker\u{202E}",
+        ] {
+            let mut c = sample_caller("acme/widgets", 0, 1);
+            c.caller_id = bad_id.to_string();
+            assert!(
+                authz
+                    .authorize(&ns, &c, "app:acme/widgets/k", NamespaceAction::Read, NOW)
+                    .is_err(),
+                "expected callerId to be rejected: {bad_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn denies_expired_caller_provenance() {
+        let authz = StandingNamespaceAuthorizer;
+        let ns = sample_namespace();
+        let mut caller = sample_caller("acme/widgets", 0, 1);
+        caller.expires_at = NOW;
+
+        let err = authz
             .authorize(
                 &ns,
                 &caller,
-                "app:acme/widgets/api-key",
-                NamespaceAction::Write
+                "app:acme/widgets/k",
+                NamespaceAction::Read,
+                NOW,
             )
-            .is_ok());
-        assert!(authz
+            .unwrap_err();
+        assert!(matches!(err, BrokerError::Forbidden(_)));
+
+        caller.expires_at = NOW - 1;
+        let err = authz
             .authorize(
                 &ns,
                 &caller,
-                "app:acme/widgets/api-key",
-                NamespaceAction::Rotate
+                "app:acme/widgets/k",
+                NamespaceAction::Read,
+                NOW,
             )
-            .is_ok());
+            .unwrap_err();
+        assert!(matches!(err, BrokerError::Forbidden(_)));
     }
 
     #[test]
@@ -429,50 +888,58 @@ mod tests {
         let caller = sample_caller("acme/other-repo", 0, 1);
 
         let err = authz
-            .authorize(&ns, &caller, "app:acme/widgets/api-key", NamespaceAction::Read)
+            .authorize(
+                &ns,
+                &caller,
+                "app:acme/widgets/api-key",
+                NamespaceAction::Read,
+                NOW,
+            )
             .unwrap_err();
         assert!(matches!(err, BrokerError::Forbidden(_)));
         assert_eq!(err.code(), "FORBIDDEN");
     }
 
     #[test]
-    fn denies_delegation_depth_exceeded() {
+    fn denies_delegation_depth_exceeded_and_caps_max_depth() {
         let authz = StandingNamespaceAuthorizer;
-        let ns = sample_namespace();
+        let mut ns = sample_namespace();
         let caller = sample_caller("acme/widgets", 3, 1);
 
         let err = authz
-            .authorize(&ns, &caller, "app:acme/widgets/api-key", NamespaceAction::Read)
+            .authorize(
+                &ns,
+                &caller,
+                "app:acme/widgets/api-key",
+                NamespaceAction::Read,
+                NOW,
+            )
             .unwrap_err();
         assert!(matches!(err, BrokerError::Forbidden(_)));
+
+        ns.allowed_principals.max_delegation_depth = MAX_DELEGATION_DEPTH + 1;
+        assert!(ns.validate().is_err());
+
+        ns.allowed_principals.max_delegation_depth = 1;
+        ns.allowed_principals.inherit_to_delegated_workers = false;
+        assert!(ns.validate().is_err());
     }
 
     #[test]
-    fn denies_mutating_shared_read_only_org_cert() {
-        let authz = StandingNamespaceAuthorizer;
-        let ns = sample_namespace();
-        let caller = sample_caller("acme/widgets", 0, 1);
-
-        for action in [NamespaceAction::Write, NamespaceAction::Rotate] {
-            let err = authz
-                .authorize(&ns, &caller, "org:acme/apple-distribution-cert", action)
-                .unwrap_err();
-            assert!(
-                matches!(err, BrokerError::Forbidden(_)),
-                "expected Forbidden for {action}"
-            );
-        }
-    }
-
-    #[test]
-    fn denies_wrong_access_policy() {
+    fn denies_per_request_approval_policy() {
         let authz = StandingNamespaceAuthorizer;
         let mut ns = sample_namespace();
-        ns.access_policy = "explicit_approval_only".to_string();
+        ns.access_policy = NamespaceAccessPolicy::PerRequestApproval;
         let caller = sample_caller("acme/widgets", 0, 1);
 
         let err = authz
-            .authorize(&ns, &caller, "app:acme/widgets/api-key", NamespaceAction::Read)
+            .authorize(
+                &ns,
+                &caller,
+                "app:acme/widgets/api-key",
+                NamespaceAction::Read,
+                NOW,
+            )
             .unwrap_err();
         assert!(matches!(err, BrokerError::Forbidden(_)));
     }
@@ -492,19 +959,23 @@ mod tests {
                 &old_caller,
                 "app:acme/widgets/api-key",
                 NamespaceAction::Read,
+                NOW,
             )
             .unwrap_err();
         assert!(matches!(err, BrokerError::Forbidden(_)));
 
         let active_caller = sample_caller("acme/widgets", 1, 2);
-        assert!(authz
-            .authorize(
-                &ns,
-                &active_caller,
-                "app:acme/widgets/api-key",
-                NamespaceAction::Read
-            )
-            .is_ok());
+        assert!(
+            authz
+                .authorize(
+                    &ns,
+                    &active_caller,
+                    "app:acme/widgets/api-key",
+                    NamespaceAction::Read,
+                    NOW,
+                )
+                .is_ok()
+        );
 
         let revoked_gen = ns.revoke().unwrap();
         assert_eq!(revoked_gen, 3);
@@ -515,9 +986,48 @@ mod tests {
                 &post_revoke_caller,
                 "app:acme/widgets/api-key",
                 NamespaceAction::Read,
+                NOW,
             )
             .unwrap_err();
         assert!(matches!(err, BrokerError::Forbidden(_)));
+    }
+
+    #[test]
+    fn rejects_app_refs_in_shared_read_only_refs() {
+        let mut ns = sample_namespace();
+        ns.shared_read_only_refs = vec!["app:acme/other".to_string()];
+        assert!(ns.validate().is_err());
+
+        ns.shared_read_only_refs = vec!["org:acme/cert/child".to_string()];
+        assert!(ns.validate().is_err());
+
+        ns.shared_read_only_refs = vec!["ORG:acme/cert".to_string()];
+        assert!(ns.validate().is_err());
+    }
+
+    #[test]
+    fn serde_matches_agent_foundry_schema_v1() {
+        let ns = sample_namespace();
+        let json = serde_json::to_value(&ns).unwrap();
+        assert_eq!(
+            json["schemaVersion"],
+            "agent-foundry.project-secret-namespace.v1"
+        );
+        assert_eq!(
+            json["accessPolicy"],
+            "bootstrap_once_standing_project_access"
+        );
+        assert_eq!(
+            json["allowedPrincipals"]["orchestratorProject"],
+            "acme/widgets"
+        );
+        assert_eq!(json["allowedPrincipals"]["inheritToDelegatedWorkers"], true);
+        assert_eq!(json["allowedPrincipals"]["maxDelegationDepth"], 2);
+        assert_eq!(json["bootstrapApprovalId"], "apr-bootstrap-001");
+        assert!(json.get("revoked").is_none());
+
+        let roundtrip: ProjectSecretNamespaceV1 = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip, ns);
     }
 
     #[test]
@@ -528,8 +1038,16 @@ mod tests {
 
         let authz = StandingNamespaceAuthorizer;
         let caller = sample_caller("acme/widgets", 0, 1);
-        assert!(authz
-            .authorize(&ns, &caller, "app:acme/widgets/api-key", NamespaceAction::Read)
-            .is_err());
+        assert!(
+            authz
+                .authorize(
+                    &ns,
+                    &caller,
+                    "app:acme/widgets/api-key",
+                    NamespaceAction::Read,
+                    NOW,
+                )
+                .is_err()
+        );
     }
 }

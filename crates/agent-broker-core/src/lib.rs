@@ -18,10 +18,11 @@ pub use model::{
     validate_reason, validate_ttl_seconds,
 };
 pub use namespace::{
-    AuthorizationGrant, CallerProvenance, DEFAULT_MAX_DELEGATION_DEPTH, NamespaceAccessPolicy,
-    NamespaceAction, NamespaceAuthorizer, PROJECT_SECRET_NAMESPACE_SCHEMA_V1,
-    ProjectSecretNamespaceV1, STANDING_PROJECT_ACCESS_POLICY, StandingNamespaceAuthorizer,
-    validate_repository,
+    AllowedPrincipalsV1, AuthorizationGrant, CallerProvenance, DEFAULT_MAX_DELEGATION_DEPTH,
+    MAX_DELEGATION_DEPTH, MAX_GRANT_GENERATION, MAX_SHARED_READ_ONLY_REFS, NamespaceAccessPolicy,
+    NamespaceAction, NamespaceAuthorizer, PER_REQUEST_APPROVAL_POLICY,
+    PROJECT_SECRET_NAMESPACE_SCHEMA_V1, ProjectSecretNamespaceV1, STANDING_PROJECT_ACCESS_POLICY,
+    StandingNamespaceAuthorizer, validate_repository, validate_shared_read_only_ref,
 };
 pub use render::{DEFAULT_MAX_STARTUP_BYTES, RenderFormat, render_startup_context};
 pub use traits::{
