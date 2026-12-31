@@ -403,16 +403,23 @@ impl StandingNamespaceAuthorizer {
         self
     }
 
-    /// Return `true` if `secret_ref` is unconditionally `proxy_only` (either ending in
-    /// `_ASC_API_KEY_P8_BASE64` or matching a registered `proxy_only_refs` entry or child key).
+    /// Return `true` if `secret_ref` is unconditionally `proxy_only` (any segment ending in
+    /// `_ASC_API_KEY_P8_BASE64`, or matching, descending from, or being an ancestor of a
+    /// registered `proxy_only_refs` entry).
     pub fn is_proxy_only_ref(&self, secret_ref: &str) -> bool {
-        if secret_ref.ends_with("_ASC_API_KEY_P8_BASE64") {
+        if secret_ref
+            .split('/')
+            .any(|segment| segment.ends_with("_ASC_API_KEY_P8_BASE64"))
+        {
             return true;
         }
         self.proxy_only_refs.iter().any(|entry| {
             secret_ref == entry
                 || secret_ref
                     .strip_prefix(entry.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+                || entry
+                    .strip_prefix(secret_ref)
                     .is_some_and(|rest| rest.starts_with('/'))
         })
     }
@@ -504,11 +511,19 @@ impl NamespaceAuthorizer for StandingNamespaceAuthorizer {
             )));
         }
 
-        // Plain reads on proxy_only refs (e.g. raw Apple .p8 keys) are always forbidden.
-        if action == NamespaceAction::Read && self.is_proxy_only_ref(secret_ref) {
-            return Err(BrokerError::Forbidden(
-                "raw read is denied for proxy_only secretRef".into(),
-            ));
+        // Plain reads on the namespace root or on proxy_only refs (including ancestors and
+        // descendants, such as raw Apple .p8 keys) are always forbidden.
+        if action == NamespaceAction::Read {
+            if secret_ref == namespace.namespace {
+                return Err(BrokerError::Forbidden(
+                    "raw read on the namespace root is denied; target a specific non-proxy_only secretRef".into(),
+                ));
+            }
+            if self.is_proxy_only_ref(secret_ref) {
+                return Err(BrokerError::Forbidden(
+                    "raw read is denied for proxy_only secretRef".into(),
+                ));
+            }
         }
 
         // Proxied operations must bind to an authorised target_app_id for this namespace.
@@ -826,10 +841,10 @@ mod tests {
         assert_eq!(grant.target_app_id, None);
         assert!(!grant.read_only);
 
-        let exact_ns_grant = authz
+        let root_read_err = authz
             .authorize(&ns, &caller, "app:acme/widgets", NamespaceAction::Read, NOW)
-            .unwrap();
-        assert!(!exact_ns_grant.read_only);
+            .unwrap_err();
+        assert!(matches!(root_read_err, BrokerError::Forbidden(_)));
 
         let ro_grant = authz
             .authorize(
@@ -857,7 +872,7 @@ mod tests {
     #[test]
     fn denies_raw_read_on_proxy_only_refs_and_enforces_target_app_id() {
         let authz = StandingNamespaceAuthorizer::new()
-            .with_proxy_only_ref("app:acme/widgets/apple-signing")
+            .with_proxy_only_ref("app:acme/widgets/apple-signing/asc-key")
             .with_allowed_app_identifier("app:acme/widgets", "com.acme.widgets");
         let ns = sample_namespace();
         let caller = sample_caller("acme/widgets", 0, 1);
@@ -874,12 +889,42 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, BrokerError::Forbidden(_)));
 
-        // Raw read on explicitly registered proxy_only ref is forbidden.
+        // Raw read on a child of an unregistered *_ASC_API_KEY_P8_BASE64 ref is forbidden.
         let err = authz
             .authorize(
                 &ns,
                 &caller,
-                "app:acme/widgets/apple-signing/key",
+                "app:acme/widgets/WIDGETS_ASC_API_KEY_P8_BASE64/raw",
+                NamespaceAction::Read,
+                NOW,
+            )
+            .unwrap_err();
+        assert!(matches!(err, BrokerError::Forbidden(_)));
+
+        // Raw read on the namespace root is forbidden.
+        let err = authz
+            .authorize(&ns, &caller, "app:acme/widgets", NamespaceAction::Read, NOW)
+            .unwrap_err();
+        assert!(matches!(err, BrokerError::Forbidden(_)));
+
+        // Raw read on a parent of a registered proxy_only ref is forbidden.
+        let err = authz
+            .authorize(
+                &ns,
+                &caller,
+                "app:acme/widgets/apple-signing",
+                NamespaceAction::Read,
+                NOW,
+            )
+            .unwrap_err();
+        assert!(matches!(err, BrokerError::Forbidden(_)));
+
+        // Raw read on explicitly registered proxy_only ref and its children is forbidden.
+        let err = authz
+            .authorize(
+                &ns,
+                &caller,
+                "app:acme/widgets/apple-signing/asc-key/raw",
                 NamespaceAction::Read,
                 NOW,
             )
