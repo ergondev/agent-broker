@@ -35,6 +35,10 @@ pub enum BrokerError {
     #[error("approval denied: {0}")]
     ApprovalDenied(String),
 
+    /// Cross-project, revoked, depth-exceeded, or read-only namespace violation.
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
     /// Secret handoff hook rejected or failed the opaque handoff.
     #[error("secret handoff error: {0}")]
     SecretHandoff(String),
@@ -59,6 +63,7 @@ impl BrokerError {
             Self::SizeLimit(_) => "SIZE_LIMIT",
             Self::DenyNeverPrint { .. } => "DENY_NEVER_PRINT",
             Self::ApprovalDenied(_) => "APPROVAL_DENIED",
+            Self::Forbidden(_) => "FORBIDDEN",
             Self::SecretHandoff(_) => "SECRET_HANDOFF_ERROR",
             Self::Io(_) => "IO_ERROR",
             Self::InvalidArgument(_) => "INVALID_ARGUMENT",
