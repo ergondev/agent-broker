@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./favicon.svg" alt="agent-broker icon" width="96" height="96" />
+</p>
+
 # agent-broker
 
 Host-agnostic Rust workspace providing tiered entity context brokering, strict `agent-foundry.entity-profile.v1` validation, thread-scoped TTL grant caching, bounded startup context projection, a CLI, and a stdio JSON-RPC 2.0 MCP server.
