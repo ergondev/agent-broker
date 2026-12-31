@@ -4,6 +4,7 @@
 pub mod engine;
 pub mod error;
 pub mod model;
+pub mod namespace;
 pub mod render;
 pub mod traits;
 
@@ -15,6 +16,12 @@ pub use model::{
     MAX_GATED_TTL_SECONDS, MAX_REASON_LEN, MAX_STORE_TOTAL_BYTES, MIN_GATED_TTL_SECONDS,
     ProfileField, ValidatorConfig, validate_entity_id, validate_field_key, validate_identifier,
     validate_reason, validate_ttl_seconds,
+};
+pub use namespace::{
+    AuthorizationGrant, CallerProvenance, DEFAULT_MAX_DELEGATION_DEPTH, NamespaceAccessPolicy,
+    NamespaceAction, NamespaceAuthorizer, PROJECT_SECRET_NAMESPACE_SCHEMA_V1,
+    ProjectSecretNamespaceV1, STANDING_PROJECT_ACCESS_POLICY, StandingNamespaceAuthorizer,
+    validate_repository,
 };
 pub use render::{DEFAULT_MAX_STARTUP_BYTES, RenderFormat, render_startup_context};
 pub use traits::{
