@@ -1,6 +1,6 @@
 //! Vendor-neutral project secret namespace definitions and fail-closed standing authorization.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,14 @@ pub const PER_REQUEST_APPROVAL_POLICY: &str = "per_request_approval";
 /// Default maximum delegation depth from the project orchestrator.
 pub const DEFAULT_MAX_DELEGATION_DEPTH: u32 = 2;
 
-/// Maximum permitted delegation depth from the project orchestrator.
-pub const MAX_DELEGATION_DEPTH: u32 = 16;
+/// Maximum permitted delegation depth from the project orchestrator (ADR §5.2).
+pub const MAX_DELEGATION_DEPTH: u32 = 2;
+
+/// Maximum permitted lifetime (seconds) for a short-lived [`CallerProvenance`] token.
+pub const MAX_CALLER_PROVENANCE_TTL_SECONDS: u64 = 900;
+
+/// Maximum length for target application identifiers (`appIdentifier` / `bundleId`).
+pub const MAX_TARGET_APP_ID_LEN: usize = 128;
 
 /// Maximum number of entries permitted in `sharedReadOnlyRefs`.
 pub const MAX_SHARED_READ_ONLY_REFS: usize = 32;
@@ -36,25 +42,37 @@ pub const MAX_REPOSITORY_LEN: usize = 200;
 pub const MAX_REF_LEN: usize = 512;
 
 /// Action requested against a secret reference inside a project namespace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NamespaceAction {
     Read,
     Write,
     Rotate,
+    /// Proxied broker operation scoped to a specific target application identifier.
+    ProxyOperation {
+        target_app_id: String,
+    },
 }
 
 impl NamespaceAction {
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Read => "read",
             Self::Write => "write",
             Self::Rotate => "rotate",
+            Self::ProxyOperation { .. } => "proxy_operation",
         }
     }
 
-    pub fn is_mutating(self) -> bool {
+    pub fn is_mutating(&self) -> bool {
         matches!(self, Self::Write | Self::Rotate)
+    }
+
+    pub fn target_app_id(&self) -> Option<&str> {
+        match self {
+            Self::ProxyOperation { target_app_id } => Some(target_app_id.as_str()),
+            _ => None,
+        }
     }
 }
 
@@ -122,11 +140,10 @@ impl AllowedPrincipalsV1 {
     }
 }
 
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
 /// Vendor-neutral project secret namespace configuration (`agent-foundry.project-secret-namespace.v1`).
+///
+/// `revoked` is store state and is skipped during serialization/deserialization so the wire
+/// JSON strictly matches the canonical schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProjectSecretNamespaceV1 {
@@ -139,7 +156,7 @@ pub struct ProjectSecretNamespaceV1 {
     pub shared_read_only_refs: Vec<String>,
     pub grant_generation: u64,
     pub bootstrap_approval_id: String,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(skip)]
     pub revoked: bool,
 }
 
@@ -263,6 +280,10 @@ impl ProjectSecretNamespaceV1 {
 }
 
 /// Verified provenance metadata for an incoming namespace access request.
+///
+/// **Precondition:** Cryptographic signature and issuer verification of the caller token MUST
+/// be performed by the transport/caller layer before constructing [`CallerProvenance`] and
+/// passing it to [`NamespaceAuthorizer::authorize`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CallerProvenance {
@@ -317,6 +338,9 @@ pub struct AuthorizationGrant {
     pub principal: String,
     pub thread_id: String,
     pub issued_at: u64,
+    pub expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_app_id: Option<String>,
 }
 
 /// Trait enforcing project-scoped standing authorization over secret namespaces.
@@ -342,9 +366,77 @@ pub trait NamespaceAuthorizer: Send + Sync {
     ) -> Result<AuthorizationGrant, BrokerError>;
 }
 
-/// Default fail-closed authorizer implementing standing project-orchestrator access rules.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct StandingNamespaceAuthorizer;
+/// Default fail-closed authorizer implementing standing project-orchestrator access rules,
+/// `proxy_only` raw-read blocking, and target application identifier binding.
+#[derive(Debug, Default, Clone)]
+pub struct StandingNamespaceAuthorizer {
+    /// Secret references (or prefixes) that must never be returned via plain `Read`.
+    /// Any reference ending in `_ASC_API_KEY_P8_BASE64` is also unconditionally proxy-only.
+    pub proxy_only_refs: BTreeSet<String>,
+    /// Authorised target application identifiers (`appIdentifier` / `bundleId`) per
+    /// `app:<org>/<repo>` namespace.
+    pub allowed_app_identifiers: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl StandingNamespaceAuthorizer {
+    /// Construct an authorizer with no extra registered `proxy_only` refs or target bindings.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a secret reference (or parent prefix) as `proxy_only` so raw `Read` is denied.
+    pub fn with_proxy_only_ref(mut self, secret_ref: impl Into<String>) -> Self {
+        self.proxy_only_refs.insert(secret_ref.into());
+        self
+    }
+
+    /// Bind an authorised target application identifier to a specific `app:<org>/<repo>` namespace.
+    pub fn with_allowed_app_identifier(
+        mut self,
+        namespace: impl Into<String>,
+        app_identifier: impl Into<String>,
+    ) -> Self {
+        self.allowed_app_identifiers
+            .entry(namespace.into())
+            .or_default()
+            .insert(app_identifier.into());
+        self
+    }
+
+    /// Return `true` if `secret_ref` is unconditionally `proxy_only` (either ending in
+    /// `_ASC_API_KEY_P8_BASE64` or matching a registered `proxy_only_refs` entry or child key).
+    pub fn is_proxy_only_ref(&self, secret_ref: &str) -> bool {
+        if secret_ref.ends_with("_ASC_API_KEY_P8_BASE64") {
+            return true;
+        }
+        self.proxy_only_refs.iter().any(|entry| {
+            secret_ref == entry
+                || secret_ref
+                    .strip_prefix(entry.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    /// Convenience helper for authorising a `proxy_only` operation bound to `target_app_id`.
+    pub fn authorize_proxy_operation(
+        &self,
+        namespace: &ProjectSecretNamespaceV1,
+        caller: &CallerProvenance,
+        secret_ref: &str,
+        target_app_id: &str,
+        now: u64,
+    ) -> Result<AuthorizationGrant, BrokerError> {
+        self.authorize(
+            namespace,
+            caller,
+            secret_ref,
+            NamespaceAction::ProxyOperation {
+                target_app_id: target_app_id.to_owned(),
+            },
+            now,
+        )
+    }
+}
 
 impl NamespaceAuthorizer for StandingNamespaceAuthorizer {
     fn authorize(
@@ -365,6 +457,12 @@ impl NamespaceAuthorizer for StandingNamespaceAuthorizer {
             return Err(BrokerError::Forbidden(
                 "caller provenance has expired".into(),
             ));
+        }
+
+        if caller.expires_at > now.saturating_add(MAX_CALLER_PROVENANCE_TTL_SECONDS) {
+            return Err(BrokerError::Forbidden(format!(
+                "caller provenance lifetime exceeds maximum {MAX_CALLER_PROVENANCE_TTL_SECONDS}s"
+            )));
         }
 
         if namespace.revoked {
@@ -406,6 +504,31 @@ impl NamespaceAuthorizer for StandingNamespaceAuthorizer {
             )));
         }
 
+        // Plain reads on proxy_only refs (e.g. raw Apple .p8 keys) are always forbidden.
+        if action == NamespaceAction::Read && self.is_proxy_only_ref(secret_ref) {
+            return Err(BrokerError::Forbidden(
+                "raw read is denied for proxy_only secretRef".into(),
+            ));
+        }
+
+        // Proxied operations must bind to an authorised target_app_id for this namespace.
+        let target_app_id = match &action {
+            NamespaceAction::ProxyOperation { target_app_id } => {
+                validate_target_app_id(target_app_id)?;
+                let authorised = self
+                    .allowed_app_identifiers
+                    .get(&namespace.namespace)
+                    .is_some_and(|set| set.contains(target_app_id.as_str()));
+                if !authorised {
+                    return Err(BrokerError::Forbidden(
+                        "target_app_id is not authorized for this namespace".into(),
+                    ));
+                }
+                Some(target_app_id.clone())
+            }
+            _ => None,
+        };
+
         // Deny by default: secret_ref MUST either be strictly under `app:<repository>`
         // or match a listed `sharedReadOnlyRefs` entry (`org:<org>/<name>` or child key).
         let read_only = match parsed_ref.scheme {
@@ -442,8 +565,39 @@ impl NamespaceAuthorizer for StandingNamespaceAuthorizer {
             principal: caller.caller_id.clone(),
             thread_id: caller.thread_id.clone(),
             issued_at: now,
+            expires_at: caller.expires_at,
+            target_app_id,
         })
     }
+}
+
+/// Validate a target application identifier (`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`, no `..`).
+pub fn validate_target_app_id(value: &str) -> Result<(), BrokerError> {
+    if value.is_empty() || value.len() > MAX_TARGET_APP_ID_LEN {
+        return Err(BrokerError::Forbidden(format!(
+            "target_app_id length must be 1..={MAX_TARGET_APP_ID_LEN} bytes"
+        )));
+    }
+    let bytes = value.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(BrokerError::Forbidden(
+            "target_app_id must start with an ASCII letter or digit".into(),
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(BrokerError::Forbidden(
+            "target_app_id contains forbidden characters".into(),
+        ));
+    }
+    if value.contains("..") {
+        return Err(BrokerError::Forbidden(
+            "target_app_id must not contain `..` traversal".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -650,7 +804,7 @@ mod tests {
 
     #[test]
     fn allows_standing_project_access_within_depth_limit() {
-        let authz = StandingNamespaceAuthorizer;
+        let authz = StandingNamespaceAuthorizer::default();
         let ns = sample_namespace();
         let caller = sample_caller("acme/widgets", 2, 1);
 
@@ -668,6 +822,8 @@ mod tests {
         assert_eq!(grant.principal, "orch-worker-1");
         assert_eq!(grant.thread_id, "thr-123");
         assert_eq!(grant.issued_at, NOW);
+        assert_eq!(grant.expires_at, FUTURE);
+        assert_eq!(grant.target_app_id, None);
         assert!(!grant.read_only);
 
         let exact_ns_grant = authz
@@ -699,8 +855,71 @@ mod tests {
     }
 
     #[test]
+    fn denies_raw_read_on_proxy_only_refs_and_enforces_target_app_id() {
+        let authz = StandingNamespaceAuthorizer::new()
+            .with_proxy_only_ref("app:acme/widgets/apple-signing")
+            .with_allowed_app_identifier("app:acme/widgets", "com.acme.widgets");
+        let ns = sample_namespace();
+        let caller = sample_caller("acme/widgets", 0, 1);
+
+        // Raw read on *_ASC_API_KEY_P8_BASE64 is always forbidden.
+        let err = authz
+            .authorize(
+                &ns,
+                &caller,
+                "app:acme/widgets/WIDGETS_ASC_API_KEY_P8_BASE64",
+                NamespaceAction::Read,
+                NOW,
+            )
+            .unwrap_err();
+        assert!(matches!(err, BrokerError::Forbidden(_)));
+
+        // Raw read on explicitly registered proxy_only ref is forbidden.
+        let err = authz
+            .authorize(
+                &ns,
+                &caller,
+                "app:acme/widgets/apple-signing/key",
+                NamespaceAction::Read,
+                NOW,
+            )
+            .unwrap_err();
+        assert!(matches!(err, BrokerError::Forbidden(_)));
+
+        // Proxied operation with exact authorised target_app_id succeeds and records audit field.
+        let grant = authz
+            .authorize_proxy_operation(
+                &ns,
+                &caller,
+                "app:acme/widgets/WIDGETS_ASC_API_KEY_P8_BASE64",
+                "com.acme.widgets",
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(grant.target_app_id.as_deref(), Some("com.acme.widgets"));
+        assert_eq!(grant.expires_at, FUTURE);
+
+        // Mismatched or malformed target_app_id is forbidden.
+        for bad_target in ["com.acme.other", "com.acme/*", "com.acme..widgets", ""] {
+            let err = authz
+                .authorize_proxy_operation(
+                    &ns,
+                    &caller,
+                    "app:acme/widgets/WIDGETS_ASC_API_KEY_P8_BASE64",
+                    bad_target,
+                    NOW,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, BrokerError::Forbidden(_)),
+                "expected Forbidden for target_app_id={bad_target:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn allows_write_and_rotate_on_project_owned_refs() {
-        let authz = StandingNamespaceAuthorizer;
+        let authz = StandingNamespaceAuthorizer::default();
         let ns = sample_namespace();
         let caller = sample_caller("acme/widgets", 0, 1);
 
@@ -730,7 +949,7 @@ mod tests {
 
     #[test]
     fn denies_by_default_cross_project_and_unlisted_refs() {
-        let authz = StandingNamespaceAuthorizer;
+        let authz = StandingNamespaceAuthorizer::default();
         let ns = sample_namespace();
         let caller = sample_caller("acme/widgets", 0, 1);
 
@@ -753,7 +972,7 @@ mod tests {
 
     #[test]
     fn denies_mutating_shared_read_only_org_cert_and_child_key() {
-        let authz = StandingNamespaceAuthorizer;
+        let authz = StandingNamespaceAuthorizer::default();
         let ns = sample_namespace();
         let caller = sample_caller("acme/widgets", 0, 1);
 
@@ -763,7 +982,7 @@ mod tests {
         ] {
             for action in [NamespaceAction::Write, NamespaceAction::Rotate] {
                 let err = authz
-                    .authorize(&ns, &caller, ref_name, action, NOW)
+                    .authorize(&ns, &caller, ref_name, action.clone(), NOW)
                     .unwrap_err();
                 assert!(
                     matches!(err, BrokerError::Forbidden(_)),
@@ -775,7 +994,7 @@ mod tests {
 
     #[test]
     fn rejects_non_canonical_and_traversal_secret_refs() {
-        let authz = StandingNamespaceAuthorizer;
+        let authz = StandingNamespaceAuthorizer::default();
         let ns = sample_namespace();
         let caller = sample_caller("acme/widgets", 0, 1);
 
@@ -805,7 +1024,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_caller_id_and_empty_orchestrator_project() {
-        let authz = StandingNamespaceAuthorizer;
+        let authz = StandingNamespaceAuthorizer::default();
         let ns = sample_namespace();
 
         let mut bad_proj = sample_caller("", 0, 1);
@@ -851,8 +1070,8 @@ mod tests {
     }
 
     #[test]
-    fn denies_expired_caller_provenance() {
-        let authz = StandingNamespaceAuthorizer;
+    fn denies_expired_and_overlong_caller_provenance() {
+        let authz = StandingNamespaceAuthorizer::default();
         let ns = sample_namespace();
         let mut caller = sample_caller("acme/widgets", 0, 1);
         caller.expires_at = NOW;
@@ -879,11 +1098,29 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, BrokerError::Forbidden(_)));
+
+        // Non-short-lived provenance tokens (> now + 900s or u64::MAX) must be rejected.
+        for bad_exp in [NOW + MAX_CALLER_PROVENANCE_TTL_SECONDS + 1, u64::MAX] {
+            caller.expires_at = bad_exp;
+            let err = authz
+                .authorize(
+                    &ns,
+                    &caller,
+                    "app:acme/widgets/k",
+                    NamespaceAction::Read,
+                    NOW,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, BrokerError::Forbidden(_)),
+                "expected Forbidden for expires_at={bad_exp}"
+            );
+        }
     }
 
     #[test]
     fn denies_cross_project_caller_with_forbidden() {
-        let authz = StandingNamespaceAuthorizer;
+        let authz = StandingNamespaceAuthorizer::default();
         let ns = sample_namespace();
         let caller = sample_caller("acme/other-repo", 0, 1);
 
@@ -902,7 +1139,7 @@ mod tests {
 
     #[test]
     fn denies_delegation_depth_exceeded_and_caps_max_depth() {
-        let authz = StandingNamespaceAuthorizer;
+        let authz = StandingNamespaceAuthorizer::default();
         let mut ns = sample_namespace();
         let caller = sample_caller("acme/widgets", 3, 1);
 
@@ -917,6 +1154,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, BrokerError::Forbidden(_)));
 
+        assert_eq!(MAX_DELEGATION_DEPTH, 2);
         ns.allowed_principals.max_delegation_depth = MAX_DELEGATION_DEPTH + 1;
         assert!(ns.validate().is_err());
 
@@ -927,7 +1165,7 @@ mod tests {
 
     #[test]
     fn denies_per_request_approval_policy() {
-        let authz = StandingNamespaceAuthorizer;
+        let authz = StandingNamespaceAuthorizer::default();
         let mut ns = sample_namespace();
         ns.access_policy = NamespaceAccessPolicy::PerRequestApproval;
         let caller = sample_caller("acme/widgets", 0, 1);
@@ -946,7 +1184,7 @@ mod tests {
 
     #[test]
     fn denies_stale_generation_after_rotation_and_revocation() {
-        let authz = StandingNamespaceAuthorizer;
+        let authz = StandingNamespaceAuthorizer::default();
         let mut ns = sample_namespace();
         let old_caller = sample_caller("acme/widgets", 1, 1);
 
@@ -1006,8 +1244,8 @@ mod tests {
     }
 
     #[test]
-    fn serde_matches_agent_foundry_schema_v1() {
-        let ns = sample_namespace();
+    fn serde_matches_agent_foundry_schema_v1_and_skips_revoked() {
+        let mut ns = sample_namespace();
         let json = serde_json::to_value(&ns).unwrap();
         assert_eq!(
             json["schemaVersion"],
@@ -1026,8 +1264,18 @@ mod tests {
         assert_eq!(json["bootstrapApprovalId"], "apr-bootstrap-001");
         assert!(json.get("revoked").is_none());
 
-        let roundtrip: ProjectSecretNamespaceV1 = serde_json::from_value(json).unwrap();
+        let roundtrip: ProjectSecretNamespaceV1 = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(roundtrip, ns);
+
+        // Even when revoked == true, wire JSON must never include `revoked`.
+        ns.revoke().unwrap();
+        let revoked_json = serde_json::to_value(&ns).unwrap();
+        assert!(revoked_json.get("revoked").is_none());
+
+        // Injecting `revoked` on the wire must be rejected by deny_unknown_fields.
+        let mut injected = json;
+        injected["revoked"] = serde_json::Value::Bool(true);
+        assert!(serde_json::from_value::<ProjectSecretNamespaceV1>(injected).is_err());
     }
 
     #[test]
@@ -1036,7 +1284,7 @@ mod tests {
         ns.namespace = "app:acme/wrong".to_string();
         assert!(ns.validate().is_err());
 
-        let authz = StandingNamespaceAuthorizer;
+        let authz = StandingNamespaceAuthorizer::default();
         let caller = sample_caller("acme/widgets", 0, 1);
         assert!(
             authz
